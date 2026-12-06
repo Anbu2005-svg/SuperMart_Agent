@@ -37,6 +37,18 @@ def sanitize_phone_for_whatsapp(phone: Optional[str]) -> Optional[str]:
     return digits
 
 
+def generate_whatsapp_message_link(phone: Optional[str], text: str) -> Dict[str, Any]:
+    """Generate a direct WhatsApp click-to-chat URL with pre-filled message text."""
+    clean_phone = sanitize_phone_for_whatsapp(phone)
+    encoded_text = urllib.parse.quote(text)
+    if clean_phone:
+        link = f"https://wa.me/{clean_phone}?text={encoded_text}"
+    else:
+        link = f"https://wa.me/?text={encoded_text}"
+    return {"phone": clean_phone, "link": link, "message": text}
+
+
+
 def generate_whatsapp_bill_link(
     bill_id: str,
     phone: Optional[str] = None

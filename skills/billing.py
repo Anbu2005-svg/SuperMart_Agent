@@ -73,25 +73,34 @@ def start_bill(customer_name: Optional[str] = None) -> Dict[str, Any]:
 
 def _resolve_sku(conn, sku_or_name: str) -> Dict[str, Any]:
     """Helper to resolve SKU ID or product name to a product record or multiple matches."""
-    cur = conn.cursor()
+    should_close = False
+    if hasattr(conn, "cursor"):
+        cur = conn.cursor()
+        should_close = True
+    else:
+        cur = conn
+
     # 1. Search by exact SKU ID
     cur.execute("SELECT * FROM products WHERE sku_id = %s AND is_active = TRUE", (sku_or_name.strip(),))
     product = cur.fetchone()
     if product:
-        cur.close()
+        if should_close:
+            cur.close()
         return {"status": "single", "product": product}
 
     # 2. Search by exact name (case-insensitive)
     cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE", (sku_or_name.strip(),))
     product = cur.fetchone()
     if product:
-        cur.close()
+        if should_close:
+            cur.close()
         return {"status": "single", "product": product}
 
     # 3. Search by substring/prefix
     cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE ORDER BY name ASC", (f"%{sku_or_name.strip()}%",))
     matches = cur.fetchall()
-    cur.close()
+    if should_close:
+        cur.close()
 
     if not matches:
         return {"status": "not_found", "product": None}

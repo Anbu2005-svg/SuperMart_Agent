@@ -12,13 +12,16 @@ from skills import (
     supplier_ledger, price_tracker, catalog_bulk, abc_analysis, cross_sell, digital_catalog, stock_reconcile,
     cash_drawer, gst_itc, reorder_alerts,
     scheduled_alerts, invoice_ocr, i18n,
-    seasonal_demand, demand_anomaly, dashboard
+    seasonal_demand, demand_anomaly, dashboard,
+    pnl_report, wastage, profit_margin, barcode_labels,
+    daily_checklist, payment_notifications, bulk_price,
+    einvoice, rfm_analytics, bill_aging, staff_activity
 )
 
 logger = logging.getLogger(__name__)
 
 # ── LLM Provider Configuration ──────────────────────────────────────
-# Uses Ollama Cloud's OpenAI-compatible API.
+# Uses OpenAI-compatible API (Groq Free Tier by default, or Ollama/OpenAI).
 # Multiple API keys supported for automatic failover on rate limit (429) errors.
 
 
@@ -31,9 +34,9 @@ def normalize_openai_base_url(base_url: str) -> str:
 
 
 API_BASE_URL = normalize_openai_base_url(
-    os.getenv("LLM_BASE_URL", "https://ollama.com/v1")
+    os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 )
-MODEL_NAME = os.getenv("LLM_MODEL", "nemotron-3-super")
+MODEL_NAME = os.getenv("LLM_MODEL", "qwen/qwen3.8-27b")
 
 
 def _load_api_keys() -> List[str]:
@@ -288,7 +291,26 @@ TOOL_DISPATCH: Dict[str, Callable] = {
     "get_upcoming_festival_projections": seasonal_demand.get_upcoming_festival_projections,
     "detect_sales_anomalies": demand_anomaly.detect_sales_anomalies,
     "get_dashboard_summary": dashboard.get_dashboard_summary,
-    "export_dashboard_html": dashboard.export_dashboard_html
+    "export_dashboard_html": dashboard.export_dashboard_html,
+    # ── Phase 5: Operations, Profit Protection & Enterprise Auditing ──
+    "get_pnl_summary": pnl_report.get_pnl_summary,
+    "export_pnl_pdf": pnl_report.export_pnl_pdf,
+    "record_stock_wastage": wastage.record_stock_wastage,
+    "get_wastage_summary": wastage.get_wastage_summary,
+    "list_wastage_records": wastage.list_wastage_records,
+    "check_catalog_profit_margins": profit_margin.check_catalog_profit_margins,
+    "validate_item_margin": profit_margin.validate_item_margin,
+    "generate_barcode_labels_pdf": barcode_labels.generate_barcode_labels_pdf,
+    "get_daily_checklist": daily_checklist.get_daily_checklist,
+    "update_checklist_task": daily_checklist.update_checklist_task,
+    "format_payment_receipt_notification": payment_notifications.format_payment_receipt_notification,
+    "send_khata_payment_receipt": payment_notifications.send_khata_payment_receipt,
+    "bulk_update_prices": bulk_price.bulk_update_prices,
+    "generate_einvoice_qr": einvoice.generate_einvoice_qr,
+    "get_customer_rfm_analysis": rfm_analytics.get_customer_rfm_analysis,
+    "get_khata_aging_summary": bill_aging.get_khata_aging_summary,
+    "log_staff_action": staff_activity.log_staff_action,
+    "get_staff_activity_summary": staff_activity.get_staff_activity_summary
 }
 
 # OpenAI-compatible tool schemas
@@ -2028,6 +2050,271 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "output_file": {"type": "string", "description": "Optional custom output HTML path"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_pnl_summary",
+            "description": "Calculate supermarket Profit & Loss (P&L) summary (Gross Sales, Net Revenue, Cost of Goods Sold, Gross Margin %, Petty Cash Expenses, Net Operating Profit).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "period": {"type": "string", "description": "Reporting period: 'today', 'yesterday', 'this_week', 'this_month', 'last_month', or 'all'"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_pnl_pdf",
+            "description": "Generate and export a formal PDF Profit & Loss statement report.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "period": {"type": "string", "description": "Reporting period: 'today', 'this_week', 'this_month', 'last_month'"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_stock_wastage",
+            "description": "Record inventory shrinkage, damage, spillage, or expired stock with automatic stock decrement, FEFO batch reduction, and financial cost tracking.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sku_or_name": {"type": "string", "description": "Product SKU ID or name"},
+                    "qty": {"type": "number", "description": "Quantity damaged or wasted"},
+                    "reason": {"type": "string", "description": "Reason: 'expired', 'damaged', 'stolen', 'sampling', 'spillage', or 'other'"},
+                    "recorded_by": {"type": "string", "description": "Staff username or role recording the wastage"},
+                    "notes": {"type": "string", "description": "Optional details or notes"}
+                },
+                "required": ["sku_or_name", "qty", "reason"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_wastage_summary",
+            "description": "Get aggregated shrinkage and wastage analytics (total loss in INR, breakdown by reason, top damaged/expired products).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "days": {"type": "integer", "description": "Lookback window in days (default 30)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_wastage_records",
+            "description": "List recent stock damage and shrinkage log records.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Max records to return (default 20)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_catalog_profit_margins",
+            "description": "Audit catalog products for negative margins (selling below cost) and low profit margins below threshold.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "min_margin_pct": {"type": "number", "description": "Minimum acceptable gross margin percentage (default 5.0%)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "validate_item_margin",
+            "description": "Validate the profit margin of an individual product before updating price or making bulk sales.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sku_or_name": {"type": "string", "description": "Product SKU ID or name"},
+                    "proposed_mrp": {"type": "number", "description": "Optional proposed selling price / MRP"},
+                    "proposed_cost": {"type": "number", "description": "Optional proposed purchase cost"}
+                },
+                "required": ["sku_or_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_barcode_labels_pdf",
+            "description": "Generate a printable PDF sheet of barcode labels/stickers with product name, barcode, and MRP.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {"type": "string", "description": "Comma-separated product names/SKUs (e.g. 'Atta, Salt, Sugar') or JSON list"},
+                    "copies_per_item": {"type": "integer", "description": "Number of label stickers per item (default 4)"},
+                    "shop_title": {"type": "string", "description": "Supermarket header title on labels"}
+                },
+                "required": ["items"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_daily_checklist",
+            "description": "Get or initialize the daily opening or closing checklist for supermarket store staff.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "shift_type": {"type": "string", "description": "'opening' (morning) or 'closing' (evening)"},
+                    "target_date": {"type": "string", "description": "Optional YYYY-MM-DD date (defaults to today)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_checklist_task",
+            "description": "Mark a daily opening or closing checklist task as completed or incomplete.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id_or_number": {"type": "integer", "description": "Task number (1-5)"},
+                    "completed": {"type": "boolean", "description": "True to mark done, False for undone"},
+                    "shift_type": {"type": "string", "description": "'opening' or 'closing'"},
+                    "completed_by": {"type": "string", "description": "Staff name marking the task"},
+                    "notes": {"type": "string", "description": "Optional note"}
+                },
+                "required": ["task_id_or_number"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "format_payment_receipt_notification",
+            "description": "Format a polite customer payment confirmation receipt text in English, Tamil, or Hindi.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_name": {"type": "string", "description": "Customer name"},
+                    "amount_paid": {"type": "number", "description": "Payment amount received in INR"},
+                    "payment_mode": {"type": "string", "description": "'Cash', 'UPI', 'Bank', etc."},
+                    "new_balance": {"type": "number", "description": "Remaining Khata balance"},
+                    "language": {"type": "string", "description": "'en', 'ta' (Tamil), or 'hi' (Hindi)"}
+                },
+                "required": ["customer_name", "amount_paid"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_khata_payment_receipt",
+            "description": "Generate payment confirmation details and direct WhatsApp receipt link for customer Khata settlement.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_name": {"type": "string", "description": "Customer name"},
+                    "amount_paid": {"type": "number", "description": "Amount paid"},
+                    "payment_mode": {"type": "string", "description": "'Cash', 'UPI', etc."},
+                    "phone": {"type": "string", "description": "Optional customer phone number"},
+                    "language": {"type": "string", "description": "'en', 'ta', or 'hi'"}
+                },
+                "required": ["customer_name", "amount_paid"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bulk_update_prices",
+            "description": "Update selling price (MRP) and purchase cost across multiple products in one atomic transaction with audit logging.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "updates": {"type": "string", "description": "Formatted price lines (e.g. 'Atta: MRP 280, Cost 240\\nSugar: MRP 48') or list of update objects"},
+                    "source": {"type": "string", "description": "Update source tag (default 'bulk_update')"},
+                    "updated_by": {"type": "string", "description": "Staff/Owner making updates"}
+                },
+                "required": ["updates"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_einvoice_qr",
+            "description": "Generate official GST E-Invoice compliant IRN hash and QR Code image for a finalized bill.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bill_id": {"type": "string", "description": "Finalized bill ID (e.g. 'BILL-XXXXXXXX')"}
+                },
+                "required": ["bill_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_customer_rfm_analysis",
+            "description": "Perform RFM (Recency, Frequency, Monetary) Customer Segmentation to identify Champions, Loyal Customers, and At-Risk shoppers.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_khata_aging_summary",
+            "description": "Generate an Accounts Receivable / Khata Credit Aging Report segmented into 0-30, 31-60, 61-90, and 90+ days aging buckets.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_staff_action",
+            "description": "Log an operational staff action (billing, cash count, discount, stock adjustment) for auditing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "telegram_id": {"type": "string", "description": "Staff Telegram ID"},
+                    "action": {"type": "string", "description": "Action type name (e.g. 'BILL_CREATED', 'DRAWER_COUNT')"},
+                    "details": {"type": "string", "description": "Description of action taken"},
+                    "staff_name": {"type": "string", "description": "Staff member name"}
+                },
+                "required": ["telegram_id", "action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_staff_activity_summary",
+            "description": "View operational audit summary of staff activities over recent days.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "days": {"type": "integer", "description": "Lookback window in days (default 7)"}
                 }
             }
         }

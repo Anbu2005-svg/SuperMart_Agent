@@ -82,3 +82,25 @@ def test_search_products_no_match():
     assert res["status"] == "success"
     assert res["count"] == 0
     assert len(res["products"]) == 0
+
+
+def test_dynamic_tool_routing_respects_api_limits():
+    from agent.control_loop import _select_tools_for_turn, MAX_TOOLS_PER_REQUEST
+
+    assert MAX_TOOLS_PER_REQUEST <= 128
+
+    pnl_tools = _select_tools_for_turn(
+        [{"role": "user", "content": "Show P&L summary and check catalog profit margins"}],
+        TOOLS_SCHEMA,
+    )
+    assert 1 <= len(pnl_tools) <= MAX_TOOLS_PER_REQUEST
+    pnl_names = {t["function"]["name"] for t in pnl_tools}
+    assert "get_pnl_summary" in pnl_names
+    assert "check_catalog_profit_margins" in pnl_names
+
+    wastage_tools = _select_tools_for_turn(
+        [{"role": "user", "content": "Record stock wastage for damaged milk"}],
+        TOOLS_SCHEMA,
+    )
+    assert len(wastage_tools) <= MAX_TOOLS_PER_REQUEST
+    assert "record_stock_wastage" in {t["function"]["name"] for t in wastage_tools}

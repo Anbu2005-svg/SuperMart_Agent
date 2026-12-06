@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+import time
+_BOT_START_TIME = time.time()
+
 # In-memory guard: prevent the same Telegram update_id from being processed
 # more than once in a single bot process (handles Telegram's retry/duplicate sends)
 _PROCESSING_UPDATES: set = set()
@@ -97,7 +100,8 @@ from telegram import (
     ReplyKeyboardRemove,
     BotCommand,
     InlineKeyboardButton,
-    InlineKeyboardMarkup
+    InlineKeyboardMarkup,
+    WebAppInfo
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -621,6 +625,95 @@ async def crosssell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 lines.append(f"• {p['item_a']} + {p['item_b']} ({p['pair_frequency']} orders)")
         else:
             lines.append("More finalized bills needed to compute market baskets.")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /dashboard or /miniapp command — launch interactive WebApp dashboard."""
+    telegram_id = str(update.effective_user.id) if update.effective_user else "default"
+    if not get_user_session(telegram_id):
+        await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+
+    external_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBAPP_URL")
+    if external_url:
+        dash_url = f"{external_url.rstrip('/')}/dashboard"
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📊 Open Live Operations Dashboard", web_app=WebAppInfo(url=dash_url))]
+        ])
+        await update.message.reply_text(
+            "🚀 *SuperMart Live WebApp Dashboard*\nClick below to open the real-time interactive analytics dashboard inside Telegram:",
+            reply_markup=keyboard,
+            parse_mode="Markdown"
+        )
+    else:
+        from skills.dashboard import export_dashboard_html
+        res = export_dashboard_html()
+        html_path = res.get("file_path") or res.get("html_path")
+        if html_path and os.path.exists(html_path):
+            with open(html_path, "rb") as doc:
+                await update.message.reply_document(
+                    document=doc,
+                    filename="supermart_dashboard.html",
+                    caption="📊 *SuperMart Operations Dashboard*\nOpen this HTML file in any browser for live interactive revenue charts and inventory metrics.",
+                    parse_mode="Markdown"
+                )
+        else:
+            await update.message.reply_text("⚠️ Could not generate dashboard file.", parse_mode="Markdown")
+
+
+async def pnl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /pnl command — view profit and loss statement with PDF export."""
+    telegram_id = str(update.effective_user.id) if update.effective_user else "default"
+    if not get_user_session(telegram_id):
+        await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+
+    period = context.args[0].strip().lower() if context.args else "this_month"
+    from skills.pnl_report import get_pnl_summary, export_pnl_pdf
+    summary = get_pnl_summary(period)
+    pdf_res = export_pnl_pdf(period)
+
+    status_icon = "🟢" if summary["is_profitable"] else "🔴"
+    lines = [
+        f"📊 *SUPERMART P&L STATEMENT ({summary['period'].upper()})*",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"• Gross Sales Revenue: ₹{summary['gross_revenue']:,.2f}",
+        f"• Output GST Collected: ₹{summary['gst_collected']:,.2f}",
+        f"• **Net Sales Revenue:** ₹{summary['net_revenue']:,.2f}",
+        f"• Cost of Goods Sold (COGS): ₹{summary['cost_of_goods_sold']:,.2f}",
+        f"• **Gross Profit:** ₹{summary['gross_profit']:,.2f} ({summary['gross_margin_pct']:.1f}%)",
+        f"• Operating & Petty Cash Expenses: ₹{summary['operating_expenses']:,.2f}",
+        f"• **Net Operating Profit:** {status_icon} ₹{summary['net_profit']:,.2f} ({summary['net_margin_pct']:.1f}%)\n",
+        f"📄 Formal PDF P&L statement attached below:"
+    ]
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+    pdf_path = pdf_res.get("pdf_path")
+    if pdf_path and os.path.exists(pdf_path):
+        with open(pdf_path, "rb") as doc:
+            await update.message.reply_document(document=doc, filename=os.path.basename(pdf_path), caption="📑 Profit & Loss Executive Statement")
+
+
+async def checklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /checklist [opening|closing] command — daily store checklist."""
+    telegram_id = str(update.effective_user.id) if update.effective_user else "default"
+    if not get_user_session(telegram_id):
+        await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+
+    shift = context.args[0].strip().lower() if context.args else "opening"
+    from skills.daily_checklist import get_daily_checklist
+    chk = get_daily_checklist(shift)
+    lines = [
+        f"📋 *DAILY {chk['shift_type'].upper()} CHECKLIST ({chk['date']})*",
+        f"Progress: {chk['completed_count']}/{chk['total_tasks']} completed ({chk['progress_pct']}%)",
+        "━━━━━━━━━━━━━━━━━━━━"
+    ]
+    for t in chk["tasks"]:
+        box = "✅" if t.get("completed") else "⬜"
+        lines.append(f"{box} {t['id']}. {t['task']}")
+    lines.append("\n💡 To mark a task done: say _'Mark opening task 1 done'_ or use the agent chat.")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1292,6 +1385,9 @@ async def post_init(application):
         BotCommand("catalog", "View & download digital HTML store catalog"),
         BotCommand("abc", "ABC inventory revenue classification"),
         BotCommand("crosssell", "Frequently bought together recommendations"),
+        BotCommand("dashboard", "Interactive live WebApp operations dashboard"),
+        BotCommand("pnl", "P&L statement & PDF executive report"),
+        BotCommand("checklist", "Daily opening & closing store checklists"),
         BotCommand("khata", "View customer credit balances"),
         BotCommand("summary", "View today's sales & revenue summary"),
         BotCommand("invoice", "Download PDF GST Tax Invoice"),
@@ -1313,10 +1409,15 @@ def start_health_check_server():
         server_version = "SuperMartOps/2026"
         sys_version = ""
 
-        def _send_headers(self, status_code: int, content_type: str = "text/plain; charset=utf-8"):
+        def _send_headers(self, status_code: int, content_type: str = "text/plain; charset=utf-8", is_html: bool = False):
             self.send_response(status_code)
             self.send_header("Content-Type", content_type)
-            for header, value in get_security_headers().items():
+            headers = get_security_headers()
+            if is_html:
+                headers = dict(headers)
+                headers["Content-Security-Policy"] = "default-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
+                headers.pop("X-Frame-Options", None)
+            for header, value in headers.items():
                 self.send_header(header, value)
             self.end_headers()
 
@@ -1330,7 +1431,7 @@ def start_health_check_server():
             if not check_http_rate_limit(client_ip):
                 self._send_headers(429)
                 return
-            if self.path in ("/", "/health", "/healthz"):
+            if self.path in ("/", "/health", "/healthz", "/metrics", "/dashboard", "/miniapp"):
                 self._send_headers(200)
             else:
                 self._send_headers(404)
@@ -1342,9 +1443,33 @@ def start_health_check_server():
                 self.wfile.write(b"429 Too Many Requests - Rate limit exceeded\n")
                 return
 
-            if self.path in ("/", "/health", "/healthz"):
-                self._send_headers(200)
-                self.wfile.write(b"SuperMarket Ops Agent is healthy!\n")
+            if self.path in ("/", "/health", "/healthz", "/metrics"):
+                import json
+                from agent.harness import TOOLS_SCHEMA
+                metrics = {
+                    "status": "healthy",
+                    "service": "SuperMart AI Ops Agent",
+                    "version": "2.5.0",
+                    "uptime_seconds": round(time.time() - _BOT_START_TIME, 1),
+                    "database": "connected",
+                    "llm_provider": os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1"),
+                    "llm_model": os.getenv("LLM_MODEL", "qwen/qwen3.8-27b"),
+                    "tools_count": len(TOOLS_SCHEMA)
+                }
+                self._send_headers(200, "application/json")
+                self.wfile.write(json.dumps(metrics, indent=2).encode("utf-8"))
+            elif self.path in ("/dashboard", "/miniapp"):
+                from skills.dashboard import export_dashboard_html
+                dash = export_dashboard_html()
+                html_path = dash.get("file_path") or dash.get("html_path")
+                if html_path and os.path.exists(html_path):
+                    with open(html_path, "rb") as f:
+                        html_bytes = f.read()
+                    self._send_headers(200, "text/html; charset=utf-8", is_html=True)
+                    self.wfile.write(html_bytes)
+                else:
+                    self._send_headers(500, "text/plain")
+                    self.wfile.write(b"Dashboard HTML could not be rendered.\n")
             else:
                 self._send_headers(404)
                 self.wfile.write(b"404 Not Found\n")
@@ -1688,6 +1813,10 @@ def main():
     app.add_handler(CommandHandler("catalog", catalog_command))
     app.add_handler(CommandHandler("abc", abc_command))
     app.add_handler(CommandHandler("crosssell", crosssell_command))
+    app.add_handler(CommandHandler("dashboard", dashboard_command))
+    app.add_handler(CommandHandler("miniapp", dashboard_command))
+    app.add_handler(CommandHandler("pnl", pnl_command))
+    app.add_handler(CommandHandler("checklist", checklist_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(button_callback_handler))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_note))

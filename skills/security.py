@@ -211,6 +211,17 @@ def validate_safe_workspace_path(
     return True, target_abs, None
 
 
+def is_safe_generated_file(file_path: Optional[str]) -> bool:
+    """Convenience validator checking if file path is within allowed project workspace directories."""
+    is_valid, _, _ = validate_safe_workspace_path(
+        file_path,
+        default_dir="generated_reports",
+        allowed_dirs=["generated_docs", "generated_reports", "data"]
+    )
+    return is_valid
+
+
+
 def get_security_headers() -> Dict[str, str]:
     """Standard HTTP security headers for webhooks & health check endpoints."""
     return {

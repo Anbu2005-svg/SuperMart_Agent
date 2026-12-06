@@ -478,5 +478,58 @@ CREATE TABLE IF NOT EXISTS low_stock_notifications (
 CREATE INDEX IF NOT EXISTS idx_low_stock_notif_sku ON low_stock_notifications(sku_id);
 CREATE INDEX IF NOT EXISTS idx_low_stock_notif_created ON low_stock_notifications(created_at);
 
+-- ══════════════════════════════════════════════════════════════════
+-- PHASE 5 EXTENSIONS: WASTAGE, DAILY CHECKLISTS, STAFF ACTIVITY
+-- ══════════════════════════════════════════════════════════════════
+
+-- Feature #5: Wastage & Shrinkage Tracking (Damaged/Expired/Stolen Stock)
+CREATE TABLE IF NOT EXISTS stock_wastage (
+    id SERIAL PRIMARY KEY,
+    sku_id VARCHAR(255) NOT NULL REFERENCES products(sku_id) ON DELETE CASCADE,
+    product_name VARCHAR(255) NOT NULL,
+    qty DOUBLE PRECISION NOT NULL,
+    cost_loss DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    reason VARCHAR(50) NOT NULL, -- 'expired', 'damaged', 'stolen', 'sampling', 'other'
+    recorded_by VARCHAR(255) NOT NULL,
+    notes TEXT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_wastage_sku ON stock_wastage(sku_id);
+CREATE INDEX IF NOT EXISTS idx_stock_wastage_reason ON stock_wastage(reason);
+CREATE INDEX IF NOT EXISTS idx_stock_wastage_created ON stock_wastage(created_at);
+
+-- Feature #9: Daily Opening & Closing Checklists
+CREATE TABLE IF NOT EXISTS daily_checklists (
+    id SERIAL PRIMARY KEY,
+    date DATE NOT NULL DEFAULT CURRENT_DATE,
+    shift_type VARCHAR(20) NOT NULL, -- 'opening', 'closing'
+    completed_by VARCHAR(255) NOT NULL,
+    checklist_json TEXT NOT NULL,
+    is_completed BOOLEAN DEFAULT FALSE,
+    notes TEXT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (date, shift_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_checklists_date ON daily_checklists(date);
+CREATE INDEX IF NOT EXISTS idx_daily_checklists_shift ON daily_checklists(shift_type);
+
+-- Feature #15: Staff Activity Audit Trail
+CREATE TABLE IF NOT EXISTS staff_activity_log (
+    id SERIAL PRIMARY KEY,
+    telegram_id VARCHAR(255) NOT NULL,
+    staff_name VARCHAR(255) NULL,
+    action VARCHAR(100) NOT NULL,
+    details TEXT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_staff_activity_user ON staff_activity_log(telegram_id);
+CREATE INDEX IF NOT EXISTS idx_staff_activity_action ON staff_activity_log(action);
+CREATE INDEX IF NOT EXISTS idx_staff_activity_created ON staff_activity_log(created_at);
+
+
 
 
