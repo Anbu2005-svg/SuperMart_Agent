@@ -1,4 +1,5 @@
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import sys
 import hashlib
 import asyncio
@@ -719,9 +720,9 @@ async def checklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    Handle voice notes and audio clips: transcribe using Groq Whisper AI in real-time
+    Handle voice notes and audio clips: transcribe locally using KiranaSpeech ONNX
     and route the transcript through the agent for multilingual voice note billing.
-    Supports English, Tamil, Hindi, Hinglish, Tanglish.
+    Supports English, Tamil, Hindi, and 9 more Indic languages without Whisper APIs.
     """
     if not update.message or not (update.message.voice or update.message.audio):
         return
@@ -732,23 +733,20 @@ async def handle_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
 
-    # Check for Groq or Whisper API key
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    voice_key = os.getenv("VOICE_TRANSCRIBE_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    from skills.voice import is_voice_asr_ready, transcribe_audio
 
-    if not (groq_key or voice_key or openai_key):
+    if not is_voice_asr_ready():
         await update.message.reply_text(
             "🎙️ **Voice note received!**\n\n"
-            "To enable free voice billing:\n"
-            "1. Create a 100% free key at [console.groq.com](https://console.groq.com) (no credit card required).\n"
-            "2. Add `GROQ_API_KEY=gsk_...` into your `.env` file.\n\n"
+            "Local KiranaSpeech ASR model files are not configured yet:\n"
+            "• Locally: place `kirana_asr_indic12_fp32.onnx` (or any `*.onnx`) & `tokens.json` in `output_55mb_final/`.\n"
+            "• On Render (private weights): set `ASR_HF_REPO` + `ASR_AUTH_TOKEN` (or `ASR_MODEL_URL` & `ASR_TOKENS_URL`) in Environment Variables.\n\n"
             "For now, please type your message as text! 🛒",
             parse_mode="Markdown"
         )
         return
 
-    waiting = await update.message.reply_text("🎤 Transcribing your voice message (Groq Whisper AI)...")
+    waiting = await update.message.reply_text("🎤 Transcribing your voice message (KiranaSpeech AI)...")
 
     try:
         audio_target = update.message.voice or update.message.audio
@@ -758,12 +756,13 @@ async def handle_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
         voice_file = await context.bot.get_file(audio_target.file_id)
         raw_bytes = await voice_file.download_as_bytearray()
 
-        from skills.voice import transcribe_audio
         res = await asyncio.to_thread(transcribe_audio, bytes(raw_bytes), filename)
 
         if res.get("status") == "success" and res.get("transcript"):
             transcript = res["transcript"]
-            await waiting.edit_text(f"🎧 Transcribed ({res.get('provider', 'Groq')}): \"{transcript}\" — processing...")
+            lang_tag = res.get("detected_lang")
+            provider_label = f"{res.get('provider', 'KiranaSpeech')}" + (f" · {lang_tag}" if lang_tag else "")
+            await waiting.edit_text(f"🎧 Transcribed ({provider_label}): \"{transcript}\" — processing...")
             await handle_message(update, context, user_text_override=transcript)
             return
         elif res.get("status") == "empty":

@@ -1,7 +1,7 @@
 # SuperMart AI Ops Agent 🛒🤖
 
 > **Autonomous Supermarket Operations AI Agent for Telegram**  
-> An enterprise-grade, autonomous Telegram AI Operations Agent designed for Indian Kirana & Modern Supermarkets. Built with **100% Free & Open-Source Tools**, Prisma Cloud PostgreSQL, Groq Free-Tier LLM (`qwen/qwen3.8-27b`) & Whisper voice transcription, FEFO batch inventory, POS billing with inline keyboards, Khata credit controls, P&L & GST compliance, and ReportLab / python-pptx document generation.
+> An enterprise-grade, autonomous Telegram AI Operations Agent designed for Indian Kirana & Modern Supermarkets. Built with **100% Free & Open-Source Tools**, Prisma Cloud PostgreSQL, Groq Free-Tier LLM (`qwen/qwen3.8-27b`), offline **KiranaSpeech ONNX** voice transcription (12 Indic languages + English, zero Whisper API), FEFO batch inventory, POS billing with inline keyboards, Khata credit controls, P&L & GST compliance, and ReportLab / python-pptx document generation.
 
 ---
 
@@ -11,7 +11,7 @@
 * **Live Deployment:** **Deployed Live on Render** 🚀 ([Render Web Service](https://render.com))
 * **Project Demo Video:** [Watch Full Demo Video on Google Drive 🎥](https://drive.google.com/file/d/1pdQ5xrjZ3hvjJYbu41JMtpRS_JPcJHjR/view?usp=sharing)
 * **Author / Contributor:** `Anbu2005-svg`
-* **Core Tech Stack:** Python 3.9+, Telegram Bot API (`python-telegram-bot`), Groq Free LLM (`qwen/qwen3.8-27b`), Groq Whisper (`whisper-large-v3-turbo`), Prisma Cloud PostgreSQL (`psycopg2-binary`), ReportLab (PDF Invoices, P&L, Barcode Sheets), `python-pptx` & Matplotlib, `qrcode`, `pytest`, Docker.
+* **Core Tech Stack:** Python 3.9+, Telegram Bot API (`python-telegram-bot`), Groq Free LLM (`qwen/qwen3.8-27b`), Offline KiranaSpeech ONNX (`onnxruntime` + `soundfile`, 57.7 MB FP32), Prisma Cloud PostgreSQL (`psycopg2-binary`), ReportLab (PDF Invoices, P&L, Barcode Sheets), `python-pptx` & Matplotlib, `qrcode`, `pytest`, Docker.
 * **Total AI Agent Tools:** **137 Registered Tools** across 11 functional categories. See the complete auto-generated reference in [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md).
 
 ---
@@ -20,7 +20,7 @@
 
 ### 1. 🎙️ Trilingual Voice Note & Chat Support (English, Tamil & Hindi)
 * **Voice-First Store Ops:** Shop owners can record Telegram voice notes or audio clips instead of typing.
-* **Ultrafast Transcription:** Powered by Groq's `whisper-large-v3-turbo` with Kirana vocabulary biasing:
+* **Offline CPU Transcription (`skills/kirana_asr.py`):** Powered by **KiranaSpeech 55MB ONNX** (zero Whisper API cost, `~215 MB` total app RAM on Render 512 MB Free Tier) supporting 12 Indic languages + English (`auto`, `en`, `ta`, `hi`, etc.):
   * **English:** *"Add 2 packets of Maggi, bill to Suresh on UPI"*
   * **Tamil (தமிழ் / Tanglish):** *"இரண்டு பாக்கெட் மேகி, ஒரு கிலோ சர்க்கரை பில் போடுங்க"* / *"2 packet Maggi bill podunga"*
   * **Hindi (हिंदी / Hinglish):** *"दो पैकेट मैगी और एक किलो चीनी का बिल बनाओ"* / *"2 packet Maggi aur 1kg chini ka bill bana do"*
@@ -135,7 +135,7 @@ Telegram Voice Note / Text Message / Barcode or Invoice Photo (update_id)
  1. Atomic Idempotency Check (PostgreSQL) ──(If duplicate)──► Return Cached Reply
        │
        ▼
- 2. Transcribe Audio (Groq Whisper: English / Tamil / Hindi)
+ 2. Transcribe Audio Locally on CPU (KiranaSpeech 55MB ONNX: EN / TA / HI + 9 Indic langs)
        │
        ▼
  3. Load Active Shop Session, RBAC Role & Standing Preferences (PostgreSQL)
@@ -159,9 +159,9 @@ Telegram Voice Note / Text Message / Barcode or Invoice Photo (update_id)
 
 ---
 
-## 🧪 Automated Test Suite (173 Tests)
+## 🧪 Automated Test Suite (176 Tests)
 
-The codebase includes **173 automated tests** across 21 test files running against PostgreSQL:
+The codebase includes **176 automated tests** across 21 test files running against PostgreSQL:
 
 ```bash
 pytest tests/ -v
@@ -175,7 +175,7 @@ pytest tests/ -v
 * **[tests/test_analytics_and_dashboard_features.py](tests/test_analytics_and_dashboard_features.py)** (3 tests): Festival seasonal demand projections, Z-score anomaly detection, HTML5 dashboard export.
 * **[tests/test_security_hardening.py](tests/test_security_hardening.py)** (26 tests): Token-bucket rate limiting, brute-force lockouts, GSTIN validation, XML escaping, path-traversal defense.
 * **[tests/test_enterprise_suite.py](tests/test_enterprise_suite.py)** (16 tests): Customer feedback, Khata EMI installment plans, purchase orders, RBAC roles.
-* **[tests/test_new_features.py](tests/test_new_features.py)** (14 tests): Supplier ledger, accounts payable, price history, bulk catalog upload, ABC classification.
+* **[tests/test_new_features.py](tests/test_new_features.py)** (17 tests): Offline KiranaSpeech ONNX voice billing (WAV + OGG/Opus + private HF download), UPI QR, expiry markdown, WhatsApp links, supplier ledger, ABC classification.
 * **[tests/test_inventory_edge_cases.py](tests/test_inventory_edge_cases.py)** (12 tests): FEFO batch expiry ordering, loose goods decimal quantities, low-stock warnings.
 * **[tests/test_barcode.py](tests/test_barcode.py)** (12 tests): Barcode photo decoding, catalog lookup, and unknown barcode handling.
 * **[tests/test_billing_edge_cases.py](tests/test_billing_edge_cases.py)** (10 tests): Multi-item bills, credit limit rejection, discount caps.
@@ -209,7 +209,7 @@ pip install -r requirements.txt
 
 # Configure environment variables
 cp .env.example .env
-# Fill in TELEGRAM_BOT_TOKEN, DATABASE_URL, GROQ_API_KEY, LLM_API_KEY_1
+# Fill in TELEGRAM_BOT_TOKEN, DATABASE_URL, LLM_API_KEY_1 (and optional private ASR_HF_REPO + ASR_AUTH_TOKEN)
 
 # Run full test suite
 pytest tests/ -v
@@ -237,7 +237,7 @@ curl http://localhost:8080/metrics
 3. Add Environment Variables:
    * `TELEGRAM_BOT_TOKEN`: Telegram bot token from `@BotFather`
    * `DATABASE_URL`: PostgreSQL connection string (Prisma / Supabase / Neon)
-   * `GROQ_API_KEY`: Groq API key for Whisper voice processing
+   * `ASR_HF_REPO` & `ASR_AUTH_TOKEN`: *(Optional, keeps model weights private outside public GitHub)* Private Hugging Face repo + read-only token so Render downloads `kirana_asr_indic12_fp32.onnx` (or `ASR_MODEL_FILENAME`) & `tokens.json` on demand (or set `ASR_MODEL_URL` & `ASR_TOKENS_URL`)
    * `LLM_API_KEY_1`: Primary Groq LLM API key
    * `PORT`: `8080` (binds automatically to built-in health, metrics & dashboard HTTP server)
 4. Deploy and enjoy 24/7 automated Supermarket operations!

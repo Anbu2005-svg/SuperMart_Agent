@@ -1,17 +1,21 @@
 """
 Comprehensive Test Suite for 4 New SuperMarket Ops Agent Features:
-1. Voice Note Billing (Groq Whisper Speech-to-Text)
+1. Voice Note Billing (Local KiranaSpeech ONNX Speech-to-Text)
 2. Dynamic UPI QR Code Generator & Invoice Embeddings
 3. Smart Expiry & Dynamic Markdown Engine
 4. WhatsApp Digital Receipt & Khata Balance Reminders
 """
 
+import io
 import os
+import wave
+import math
+import struct
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from datetime import date, timedelta
 
-from skills.voice import transcribe_audio, KIRANA_VOCAB_PROMPT
+from skills.voice import transcribe_audio, is_voice_asr_ready, KIRANA_VOCAB_PROMPT
 from skills.upi import build_upi_uri, generate_upi_qr_code, generate_upi_qr_for_bill
 from skills.expiry import get_expiring_batches, recommend_markdown_discounts, apply_clearance_discount
 from skills.whatsapp import (
@@ -24,38 +28,102 @@ from docgen.invoice_template import generate_pdf_invoice
 
 
 class TestVoiceNoteBilling(unittest.TestCase):
-    """Test Voice Note Billing skill."""
+    """Test Voice Note Billing skill with KiranaSpeech ONNX."""
 
     def test_empty_audio_bytes(self):
         res = transcribe_audio(b"")
         self.assertEqual(res["status"], "error")
         self.assertIn("empty", res["message"].lower())
 
-    @patch("httpx.Client.post")
-    def test_successful_groq_transcription(self, mock_post):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "text": "Make a bill for 2 packets Maggi and 1kg sugar paid by UPI"
+    @patch("skills.voice.transcribe_audio_bytes")
+    def test_successful_kirana_asr_transcription(self, mock_asr):
+        mock_asr.return_value = {
+            "text": "Make a bill for 2 packets Maggi and 1kg sugar paid by UPI",
+            "detected_lang": "en",
+            "lang_confidence": 0.99,
+            "decode_mode": "beam",
+            "latency_sec": 0.35,
         }
-        mock_post.return_value = mock_resp
 
-        with patch("skills.voice.GROQ_API_KEY", "gsk_dummy_test_key"):
-            res = transcribe_audio(b"fake_ogg_data", filename="voice.ogg")
-            self.assertEqual(res["status"], "success")
-            self.assertIn("Maggi", res["transcript"])
-            self.assertEqual(res["provider"], "Groq")
+        res = transcribe_audio(b"fake_ogg_data", filename="voice.ogg")
+        self.assertEqual(res["status"], "success")
+        self.assertIn("Maggi", res["transcript"])
+        self.assertEqual(res["provider"], "KiranaSpeech (Local ONNX)")
+        self.assertEqual(res["model"], "kirana-asr-indic12-55mb-fp32")
+        mock_asr.assert_called_once()
 
-    @patch("httpx.Client.post")
-    def test_empty_speech_transcription(self, mock_post):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"text": "   "}
-        mock_post.return_value = mock_resp
+    @patch("skills.voice.transcribe_audio_bytes")
+    def test_empty_speech_transcription(self, mock_asr):
+        mock_asr.return_value = {"text": "   ", "detected_lang": "en"}
 
-        with patch("skills.voice.GROQ_API_KEY", "gsk_dummy_test_key"):
-            res = transcribe_audio(b"silent_ogg_data", filename="voice.ogg")
-            self.assertEqual(res["status"], "empty")
+        res = transcribe_audio(b"silent_ogg_data", filename="voice.ogg")
+        self.assertEqual(res["status"], "empty")
+
+    def test_live_kirana_asr_wav_when_model_present(self):
+        if not is_voice_asr_ready():
+            self.skipTest("KiranaSpeech weights not present in environment")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            frames = [int(800 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(16000)]
+            wf.writeframes(struct.pack("<" + "h" * len(frames), *frames))
+
+        res = transcribe_audio(buf.getvalue(), filename="test.wav")
+        self.assertIn(res["status"], ("success", "empty"))
+
+    def test_live_kirana_asr_ogg_opus_when_model_present(self):
+        if not is_voice_asr_ready():
+            self.skipTest("KiranaSpeech weights not present in environment")
+        import numpy as np
+        import soundfile as sf
+
+        audio = (0.05 * np.sin(2 * np.pi * 440 * np.linspace(0, 1.5, 24000))).astype(np.float32)
+        buf = io.BytesIO()
+        sf.write(buf, audio, 16000, format="OGG", subtype="OPUS")
+
+        res = transcribe_audio(buf.getvalue(), filename="voice.ogg")
+        self.assertIn(res["status"], ("success", "empty"))
+        if res["status"] == "success":
+            self.assertEqual(res["provider"], "KiranaSpeech (Local ONNX)")
+
+    def test_private_hf_download_bootstrap(self):
+        import tempfile
+        from skills import kirana_asr
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "ASR_MODEL_DIR": tmpdir,
+                "ASR_HF_REPO": "private-org/private-kirana-asr",
+                "ASR_AUTH_TOKEN": "hf_secret_readonly_token",
+            }
+            seen_urls = []
+            seen_headers = []
+
+            class FakeResp:
+                status_code = 200
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def iter_bytes(self, chunk_size=1024):
+                    yield b"dummy-payload"
+
+            class FakeClient:
+                def __init__(self, *a, **kw): pass
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def stream(self, method, url, headers=None):
+                    seen_urls.append(url)
+                    seen_headers.append(headers or {})
+                    return FakeResp()
+
+            with patch.dict(os.environ, env, clear=False), patch("skills.kirana_asr.httpx.Client", FakeClient):
+                m_path, t_path = kirana_asr.ensure_model_files()
+                self.assertTrue(m_path.is_file())
+                self.assertTrue(t_path.is_file())
+                self.assertEqual(len(seen_urls), 2)
+                self.assertTrue(all(h.get("Authorization") == "Bearer hf_secret_readonly_token" for h in seen_headers))
+                self.assertTrue(any("huggingface.co/private-org/private-kirana-asr/resolve/main/kirana_asr_indic12_fp32.onnx" in u for u in seen_urls))
 
     def test_vocabulary_prompt_coverage(self):
         self.assertIn("Maggi", KIRANA_VOCAB_PROMPT)

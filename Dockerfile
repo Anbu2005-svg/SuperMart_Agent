@@ -5,11 +5,13 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies for ReportLab, Barcode rendering, and psycopg2
+# Install system dependencies for ReportLab, Barcode rendering, PostgreSQL, and Audio decoding
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libpq-dev \
     libzbar0 \
+    libsndfile1 \
+    ffmpeg \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

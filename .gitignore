@@ -20,4 +20,7 @@ node_modules/
 *.key
 *.cert
 *.crt
+*.onnx
 en.openfoodfacts.org.products.csv.gz
+output_55mb_final/
+output_55mb_final/
