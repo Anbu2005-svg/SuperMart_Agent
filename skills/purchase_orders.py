@@ -249,14 +249,25 @@ def _create_po_pdf(
     doc.build(story)
 
 
-def list_purchase_orders() -> Dict[str, Any]:
+def list_purchase_orders(supplier_name: Optional[str] = None) -> Dict[str, Any]:
     """
-    List all generated purchase orders and their status.
+    List generated purchase orders and their status, optionally filtered by supplier name.
     """
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT po_id, supplier_name, status, total_estimated_cost, created_at, pdf_path FROM purchase_orders ORDER BY created_at DESC LIMIT 10")
+        if supplier_name and str(supplier_name).strip():
+            escaped = str(supplier_name).strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            cur.execute(
+                "SELECT po_id, supplier_name, status, total_estimated_cost, created_at, pdf_path "
+                "FROM purchase_orders WHERE supplier_name ILIKE %s ORDER BY created_at DESC LIMIT 10",
+                (f"%{escaped}%",)
+            )
+        else:
+            cur.execute(
+                "SELECT po_id, supplier_name, status, total_estimated_cost, created_at, pdf_path "
+                "FROM purchase_orders ORDER BY created_at DESC LIMIT 10"
+            )
         rows = cur.fetchall()
         cur.close()
 

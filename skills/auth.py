@@ -2,6 +2,7 @@ import os
 import time
 import hmac
 import hashlib
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, Tuple
 from db.models import get_db_connection, immediate_transaction
@@ -11,27 +12,47 @@ IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 # In-memory tracking for failed login attempts to prevent brute-force attacks
 # {identifier: {"count": int, "locked_until": float}}
 _FAILED_LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
+_AUTH_LOCK = threading.Lock()
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_DURATION_SECONDS = 300  # 5 minutes
 
 
+PBKDF2_ITERATIONS = 600000
+
+
 def _hash_password(password: str) -> str:
-    """Hash password using PBKDF2-HMAC-SHA256 with 100,000 iterations and a cryptographically secure random salt."""
+    """Hash password using PBKDF2-HMAC-SHA256 with OWASP-recommended 600,000 iterations and random salt."""
     salt = os.urandom(16).hex()
-    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000).hex()
-    return f"pbkdf2${salt}${derived}"
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${derived}"
 
 
 def _verify_password(password: str, stored_hash: str) -> Tuple[bool, bool]:
     """
     Verify password against stored hash using constant-time comparison.
     Returns (is_valid, needs_upgrade).
-    Supports backward compatibility with legacy SHA-256 hashes and indicates when upgrade is needed.
+    Supports `pbkdf2_sha256$<iters>$<salt>$<hash>`, legacy `pbkdf2$<salt>$<hash>` (100k),
+    and legacy static-salt SHA-256 hashes (auto-upgrading older formats on login).
     """
     if not stored_hash or not password:
         return False, False
 
-    if stored_hash.startswith("pbkdf2$"):
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            parts = stored_hash.split("$")
+            if len(parts) != 4:
+                return False, False
+            iters = int(parts[1])
+            if iters < 10000 or iters > 2000000:
+                return False, False
+            salt = parts[2]
+            expected_derived = parts[3]
+            computed_derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iters).hex()
+            is_valid = hmac.compare_digest(computed_derived, expected_derived)
+            return is_valid, (is_valid and iters < PBKDF2_ITERATIONS)
+        except Exception:
+            return False, False
+    elif stored_hash.startswith("pbkdf2$"):
         try:
             parts = stored_hash.split("$")
             if len(parts) != 3:
@@ -40,15 +61,15 @@ def _verify_password(password: str, stored_hash: str) -> Tuple[bool, bool]:
             expected_derived = parts[2]
             computed_derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000).hex()
             is_valid = hmac.compare_digest(computed_derived, expected_derived)
-            return is_valid, False
+            return is_valid, is_valid
         except Exception:
             return False, False
     else:
-        # Legacy SHA-256 with static salt
+        # Legacy SHA-256 with static salt (auto-upgraded on successful login)
         legacy_salt = "supermarket_ops_salt_2026"
         legacy_hash = hashlib.sha256((password + legacy_salt).encode("utf-8")).hexdigest()
         is_valid = hmac.compare_digest(stored_hash, legacy_hash)
-        return is_valid, True
+        return is_valid, is_valid
 
 
 MAX_TRACKED_IDENTIFIERS = 1000
@@ -64,35 +85,38 @@ def _prune_expired_failed_attempts(now: float) -> None:
 def _check_rate_limit(identifier: str) -> Optional[str]:
     """Check if identifier is currently locked out from login attempts."""
     now = time.time()
-    record = _FAILED_LOGIN_ATTEMPTS.get(identifier)
-    if record and record.get("locked_until", 0) > now:
-        remaining = int(record["locked_until"] - now)
-        return f"Too many failed login attempts. Account temporarily locked for {remaining} seconds. Please try again later."
+    with _AUTH_LOCK:
+        record = _FAILED_LOGIN_ATTEMPTS.get(identifier)
+        if record and record.get("locked_until", 0) > now:
+            remaining = int(record["locked_until"] - now)
+            return f"Too many failed login attempts. Account temporarily locked for {remaining} seconds. Please try again later."
     return None
 
 
 def _record_failed_attempt(identifier: str) -> None:
     """Record a failed login attempt and apply lockout if threshold exceeded with memory bounds."""
     now = time.time()
-    if len(_FAILED_LOGIN_ATTEMPTS) >= MAX_TRACKED_IDENTIFIERS:
-        _prune_expired_failed_attempts(now)
+    with _AUTH_LOCK:
         if len(_FAILED_LOGIN_ATTEMPTS) >= MAX_TRACKED_IDENTIFIERS:
-            # Force prune oldest entries to prevent memory exhaustion
-            excess = len(_FAILED_LOGIN_ATTEMPTS) - MAX_TRACKED_IDENTIFIERS + 100
-            for k in list(_FAILED_LOGIN_ATTEMPTS.keys())[:excess]:
-                _FAILED_LOGIN_ATTEMPTS.pop(k, None)
+            _prune_expired_failed_attempts(now)
+            if len(_FAILED_LOGIN_ATTEMPTS) >= MAX_TRACKED_IDENTIFIERS:
+                # Force prune oldest entries to prevent memory exhaustion
+                excess = len(_FAILED_LOGIN_ATTEMPTS) - MAX_TRACKED_IDENTIFIERS + 100
+                for k in list(_FAILED_LOGIN_ATTEMPTS.keys())[:excess]:
+                    _FAILED_LOGIN_ATTEMPTS.pop(k, None)
 
-    record = _FAILED_LOGIN_ATTEMPTS.get(identifier, {"count": 0, "locked_until": 0})
-    if record.get("locked_until", 0) <= now:
-        record["count"] = record.get("count", 0) + 1
-        if record["count"] >= MAX_LOGIN_ATTEMPTS:
-            record["locked_until"] = now + LOCKOUT_DURATION_SECONDS
-    _FAILED_LOGIN_ATTEMPTS[identifier] = record
+        record = _FAILED_LOGIN_ATTEMPTS.get(identifier, {"count": 0, "locked_until": 0})
+        if record.get("locked_until", 0) <= now:
+            record["count"] = record.get("count", 0) + 1
+            if record["count"] >= MAX_LOGIN_ATTEMPTS:
+                record["locked_until"] = now + LOCKOUT_DURATION_SECONDS
+        _FAILED_LOGIN_ATTEMPTS[identifier] = record
 
 
 def _reset_failed_attempts(identifier: str) -> None:
     """Clear failed login attempts on successful authentication."""
-    _FAILED_LOGIN_ATTEMPTS.pop(identifier, None)
+    with _AUTH_LOCK:
+        _FAILED_LOGIN_ATTEMPTS.pop(identifier, None)
 
 
 from skills.security import sanitize_input, validate_password_strength
@@ -150,7 +174,8 @@ def login_shop(telegram_id: str, shop_name: str, password: str) -> Dict[str, Any
     name = sanitize_input(shop_name, max_length=100)
     clean_pwd = sanitize_input(password, max_length=128)
     clean_tid = sanitize_input(telegram_id, max_length=64)
-    lockout_msg = _check_rate_limit(f"{clean_tid}:{name.lower()}")
+    rate_key = f"{clean_tid}:{name.lower()}"
+    lockout_msg = _check_rate_limit(rate_key)
     if lockout_msg:
         return {"status": "error", "message": lockout_msg}
 
@@ -161,20 +186,20 @@ def login_shop(telegram_id: str, shop_name: str, password: str) -> Dict[str, Any
         shop = cur.fetchone()
         cur.close()
         if not shop:
-            _record_failed_attempt(f"{telegram_id}:{name.lower()}")
+            _record_failed_attempt(rate_key)
             return {"status": "error", "message": f"Shop '{name}' not found. Please check spelling or sign up as a New Shop."}
 
-        is_valid, needs_upgrade = _verify_password(password.strip(), shop["password_hash"])
+        is_valid, needs_upgrade = _verify_password(clean_pwd, shop["password_hash"])
         if not is_valid:
-            _record_failed_attempt(f"{telegram_id}:{name.lower()}")
+            _record_failed_attempt(rate_key)
             return {"status": "error", "message": "Invalid password for this shop!"}
 
         # Clear failed attempt counter on success
-        _reset_failed_attempts(f"{telegram_id}:{name.lower()}")
+        _reset_failed_attempts(rate_key)
 
         # Auto-upgrade legacy SHA-256 hash to modern PBKDF2-HMAC-SHA256
         if needs_upgrade:
-            new_hash = _hash_password(password.strip())
+            new_hash = _hash_password(clean_pwd)
             with immediate_transaction(conn):
                 cur_up = conn.cursor()
                 cur_up.execute("UPDATE shops SET password_hash = %s WHERE shop_id = %s", (new_hash, shop["shop_id"]))
@@ -188,7 +213,7 @@ def login_shop(telegram_id: str, shop_name: str, password: str) -> Dict[str, Any
                 ON CONFLICT (telegram_id) DO UPDATE SET
                     shop_id = EXCLUDED.shop_id,
                     authenticated_at = CURRENT_TIMESTAMP
-            """, (str(telegram_id), shop["shop_id"]))
+            """, (clean_tid, shop["shop_id"]))
             cur.close()
 
         return {

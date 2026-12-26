@@ -335,22 +335,27 @@ def compute_log_mel_numpy(wav: np.ndarray, meta: dict) -> np.ndarray:
         wav_padded,
         shape=(n_frames_stft, n_fft),
         strides=(hop_length * stride, stride),
-    ).copy()
+    )[:-1]
 
-    frames = frames[:-1]
-
-    hann = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_length, dtype=np.float32) / win_length)).astype(
-        np.float32
-    )
-    if win_length == n_fft:
-        win_buf = hann
+    win_key = (n_fft, win_length)
+    cached_win = meta.get("_win_buf")
+    if cached_win is None or meta.get("_win_buf_key") != win_key:
+        hann = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_length, dtype=np.float32) / win_length)).astype(
+            np.float32
+        )
+        if win_length == n_fft:
+            win_buf = hann
+        else:
+            win_buf = np.zeros(n_fft, dtype=np.float32)
+            left = (n_fft - win_length) // 2
+            win_buf[left : left + win_length] = hann
+        meta["_win_buf"] = win_buf
+        meta["_win_buf_key"] = win_key
     else:
-        win_buf = np.zeros(n_fft, dtype=np.float32)
-        left = (n_fft - win_length) // 2
-        win_buf[left : left + win_length] = hann
+        win_buf = cached_win
 
-    frames *= win_buf[None, :]
-    spec = np.fft.rfft(frames, n=n_fft, axis=-1)
+    windowed_frames = frames * win_buf[None, :]
+    spec = np.fft.rfft(windowed_frames, n=n_fft, axis=-1)
     magnitudes = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32)
 
     mel_spec = np.matmul(mel_fb, magnitudes.T)

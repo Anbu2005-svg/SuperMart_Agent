@@ -11,11 +11,13 @@ import os
 import re
 import json
 import logging
+import math
 from typing import Dict, Any, List, Optional
-from db.models import get_db_connection, immediate_transaction
+from db.models import get_db_connection
 from skills.inventory import receive_stock
 from skills.billing import _resolve_sku
 from skills.supplier_ledger import add_supplier, record_supplier_bill
+from skills.security import validate_safe_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +100,37 @@ def parse_invoice_image(
     Extracts vendor header and tabular line items, mapping them to local SKUs.
     """
     extracted_data = None
+    safe_image_path: Optional[str] = None
+
+    if isinstance(image_bytes_or_path, (str, os.PathLike)):
+        raw_fs = os.fspath(image_bytes_or_path)
+        raw_path = (
+            raw_fs.decode("utf-8", errors="replace").strip()
+            if isinstance(raw_fs, (bytes, bytearray))
+            else str(raw_fs).strip()
+        )
+        if raw_path:
+            ok, resolved_path, err_msg = validate_safe_workspace_path(
+                raw_path,
+                default_dir="data",
+                allowed_dirs=["data", "generated_docs", "generated_reports", "test_assets"],
+                allow_create_dir=False,
+            )
+            if not ok:
+                return {"status": "error", "message": f"Invalid invoice image path: {err_msg}"}
+            safe_image_path = resolved_path
+            if not raw_text_hint and not os.path.isfile(safe_image_path):
+                return {"status": "error", "message": f"Invoice image file not found: {raw_path}"}
+        elif not raw_text_hint:
+            return {"status": "error", "message": "Invalid invoice image path: File path cannot be empty."}
+    elif isinstance(image_bytes_or_path, (bytes, bytearray)):
+        if len(image_bytes_or_path) == 0 and not raw_text_hint:
+            return {"status": "error", "message": "Invalid invoice image input: image bytes cannot be empty."}
+    elif not raw_text_hint:
+        return {
+            "status": "error",
+            "message": "Invalid invoice image input: expected image bytes or a safe file path."
+        }
 
     # Check if Gemini Multimodal Vision API is available
     gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -119,15 +152,29 @@ def parse_invoice_image(
 
             # If image bytes
             if isinstance(image_bytes_or_path, (bytes, bytearray)):
-                parts = [{"mime_type": "image/jpeg", "data": bytes(image_bytes_or_path)}, prompt]
-            else:
+                raw_bytes = bytes(image_bytes_or_path)
+                if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    mime_type = "image/png"
+                elif raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+                    mime_type = "image/webp"
+                else:
+                    mime_type = "image/jpeg"
+                parts = [{"mime_type": mime_type, "data": raw_bytes}, prompt]
+                response = model.generate_content(parts)
+            elif safe_image_path:
                 from PIL import Image
-                img = Image.open(image_bytes_or_path)
-                parts = [img, prompt]
+                with Image.open(safe_image_path) as img:
+                    parts = [img, prompt]
+                    response = model.generate_content(parts)
+            else:
+                raise ValueError("No valid invoice image supplied.")
 
-            response = model.generate_content(parts)
             clean_json = response.text.strip().replace("```json", "").replace("```", "").strip()
-            extracted_data = json.loads(clean_json)
+            parsed = json.loads(clean_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                extracted_data = parsed
+            else:
+                logger.warning("Gemini Vision OCR returned unexpected JSON structure.")
         except Exception as e:
             logger.warning(f"Gemini Vision OCR extraction failed or unavailable: {e}")
 
@@ -142,8 +189,21 @@ def parse_invoice_image(
         matched_items = []
         total_invoice_cost = 0.0
 
-        for it in extracted_data.get("items", []):
-            item_name = it["item_name"]
+        raw_items = extracted_data.get("items") if isinstance(extracted_data, dict) else []
+        for it in (raw_items if isinstance(raw_items, list) else []):
+            if not isinstance(it, dict):
+                continue
+            item_name = str(it.get("item_name") or "").strip()
+            if not item_name:
+                continue
+            try:
+                qty = float(it.get("quantity", 0))
+                cost_price = float(it.get("cost_price", 0))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(qty) or qty <= 0 or not math.isfinite(cost_price) or cost_price < 0:
+                continue
+
             res = _resolve_sku(conn, item_name)
             sku_id = None
             prod_name = item_name
@@ -160,7 +220,7 @@ def parse_invoice_image(
                 prod_name = p["name"]
                 current_stock = p["quantity"]
 
-            line_tot = round(it["quantity"] * it["cost_price"], 2)
+            line_tot = round(qty * cost_price, 2)
             total_invoice_cost += line_tot
 
             matched_items.append({
@@ -168,9 +228,9 @@ def parse_invoice_image(
                 "matched_sku_id": sku_id,
                 "matched_product_name": prod_name,
                 "current_stock": current_stock,
-                "intake_qty": it["quantity"],
-                "unit": it.get("unit", "packet"),
-                "cost_price": it["cost_price"],
+                "intake_qty": qty,
+                "unit": str(it.get("unit") or "packet"),
+                "cost_price": cost_price,
                 "line_total": line_tot,
                 "match_status": "matched" if sku_id else "unmatched_new_product"
             })
@@ -206,11 +266,16 @@ def intake_invoice_stock(
     total_cost = 0.0
 
     for it in items:
+        if not isinstance(it, dict):
+            continue
         sku = it.get("matched_sku_id") or it.get("sku_id")
-        qty = float(it.get("intake_qty") or it.get("quantity") or 0.0)
-        cost = float(it.get("cost_price") or 0.0)
+        try:
+            qty = float(it.get("intake_qty") or it.get("quantity") or 0.0)
+            cost = float(it.get("cost_price") or 0.0)
+        except (TypeError, ValueError):
+            continue
 
-        if not sku or qty <= 0:
+        if not sku or not math.isfinite(qty) or qty <= 0 or not math.isfinite(cost) or cost < 0:
             continue
 
         res = receive_stock(sku_id=sku, qty=qty, cost_price=cost if cost > 0 else None)
@@ -229,14 +294,16 @@ def intake_invoice_stock(
     if record_payable_bill and total_cost > 0:
         try:
             supp_res = add_supplier(name=vendor_name)
-            supp_id = supp_res["supplier"]["supplier_id"]
-            rec_res = record_supplier_bill(
-                supplier_id=supp_id,
-                total_amount=total_cost,
-                vendor_bill_no=invoice_number,
-                notes=f"Auto-recorded from photo invoice OCR intake ({len(intake_results)} items)"
-            )
-            bill_id = rec_res.get("bill", {}).get("bill_id")
+            supp_obj = supp_res.get("supplier") if isinstance(supp_res, dict) else None
+            supp_id = supp_obj.get("supplier_id") if isinstance(supp_obj, dict) else None
+            if supp_id:
+                rec_res = record_supplier_bill(
+                    supplier_id=supp_id,
+                    total_amount=total_cost,
+                    vendor_bill_no=invoice_number,
+                    notes=f"Auto-recorded from photo invoice OCR intake ({len(intake_results)} items)"
+                )
+                bill_id = rec_res.get("bill", {}).get("bill_id")
         except Exception as e:
             logger.warning(f"Could not record supplier payable bill: {e}")
 

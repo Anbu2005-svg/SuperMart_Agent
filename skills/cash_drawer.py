@@ -238,18 +238,48 @@ def close_cash_drawer(
     if not isinstance(closing_cash_counted, (int, float)) or not math.isfinite(closing_cash_counted) or closing_cash_counted < 0:
         return {"status": "error", "message": "Closing cash counted must be a non-negative number."}
 
-    status_info = get_cash_drawer_status()
-    if status_info.get("status") != "success":
-        return {"status": "error", "message": "No active open cash drawer session to close."}
-
-    session_id = status_info["session_id"]
-    expected = status_info["reconciliation"]["expected_cash_in_drawer"]
-    variance = round(closing_cash_counted - expected, 2)
-
     conn = get_db_connection()
     try:
         with immediate_transaction(conn):
             cur = conn.cursor()
+            cur.execute("SELECT * FROM cash_drawer_sessions WHERE status = 'open' ORDER BY session_id DESC LIMIT 1 FOR UPDATE")
+            session = cur.fetchone()
+            if not session:
+                cur.close()
+                return {"status": "error", "message": "No active open cash drawer session to close."}
+
+            session_id = session["session_id"]
+            opened_at = session["opened_at"]
+            opening_cash = float(session["opening_cash"] or 0.0)
+
+            cur.execute("""
+                SELECT COALESCE(SUM(total), 0) AS total_cash_sales
+                FROM bills
+                WHERE status = 'finalized'
+                  AND payment_mode = 'cash'
+                  AND finalized_at >= %s
+            """, (opened_at,))
+            cash_sales = float(cur.fetchone()["total_cash_sales"] or 0.0)
+
+            cur.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN expense_type = 'expense' THEN amount ELSE 0 END), 0) AS total_expenses,
+                    COALESCE(SUM(CASE WHEN expense_type = 'cash_in' THEN amount ELSE 0 END), 0) AS total_cash_in,
+                    COALESCE(SUM(CASE WHEN expense_type = 'cash_drop' THEN amount ELSE 0 END), 0) AS total_cash_drop
+                FROM petty_cash_expenses
+                WHERE session_id = %s
+            """, (session_id,))
+            petty_row = cur.fetchone()
+            expected = round(
+                opening_cash
+                + cash_sales
+                + float(petty_row["total_cash_in"] or 0.0)
+                - float(petty_row["total_expenses"] or 0.0)
+                - float(petty_row["total_cash_drop"] or 0.0),
+                2,
+            )
+            variance = round(closing_cash_counted - expected, 2)
+
             cur.execute("""
                 UPDATE cash_drawer_sessions
                 SET closed_by = %s,
@@ -259,8 +289,11 @@ def close_cash_drawer(
                     variance = %s,
                     status = 'closed',
                     notes = COALESCE(notes, '') || %s
-                WHERE session_id = %s
+                WHERE session_id = %s AND status = 'open'
             """, (closed_by.strip(), closing_cash_counted, expected, variance, f" | Close notes: {notes}" if notes else "", session_id))
+            if cur.rowcount == 0:
+                cur.close()
+                return {"status": "error", "message": "Cash drawer session was already closed."}
 
             _log_event(conn, "CASH_DRAWER_CLOSED", "cash_drawer", str(session_id),
                        details={"closed_by": closed_by, "counted": closing_cash_counted, "expected": expected, "variance": variance},

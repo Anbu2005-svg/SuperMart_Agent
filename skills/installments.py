@@ -174,20 +174,31 @@ def record_installment_payment(
         conn.close()
 
 
-def list_active_installments() -> Dict[str, Any]:
+def list_active_installments(customer_name: Optional[str] = None) -> Dict[str, Any]:
     """
-    List all ongoing EMI plans with upcoming due dates and overdue statuses.
+    List ongoing EMI plans with upcoming due dates and overdue statuses,
+    optionally filtered by customer name.
     """
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cur.execute("""
-            SELECT ki.*, c.name as customer_name, c.phone
-            FROM khata_installments ki
-            JOIN customers c ON ki.customer_id = c.customer_id
-            WHERE ki.status = 'active'
-            ORDER BY ki.due_date ASC
-        """)
+        if customer_name and str(customer_name).strip():
+            escaped = str(customer_name).strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            cur.execute("""
+                SELECT ki.*, c.name as customer_name, c.phone
+                FROM khata_installments ki
+                JOIN customers c ON ki.customer_id = c.customer_id
+                WHERE ki.status = 'active' AND c.name ILIKE %s
+                ORDER BY ki.due_date ASC
+            """, (f"%{escaped}%",))
+        else:
+            cur.execute("""
+                SELECT ki.*, c.name as customer_name, c.phone
+                FROM khata_installments ki
+                JOIN customers c ON ki.customer_id = c.customer_id
+                WHERE ki.status = 'active'
+                ORDER BY ki.due_date ASC
+            """)
         rows = cur.fetchall()
         cur.close()
 

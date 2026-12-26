@@ -15,6 +15,7 @@ import os
 import re
 import time
 import logging
+import threading
 from xml.sax.saxutils import escape as _sax_escape
 from typing import Dict, Any, Tuple, Optional, List
 
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 # In-memory IP tracking for HTTP health-check / webhook rate limiting
 # {client_ip: [timestamp1, timestamp2, ...]}
 _HTTP_IP_RATE_BUCKETS: Dict[str, List[float]] = {}
+_HTTP_RATE_LOCK = threading.Lock()
 MAX_HTTP_IPS_TRACKED = 2000
 
 
@@ -90,16 +92,15 @@ def validate_environment() -> Dict[str, Any]:
 def is_admin_user(telegram_id: str) -> bool:
     """Check if a given Telegram user ID is an authorized Administrator.
     Configured via ADMIN_TELEGRAM_IDS in .env (comma-separated list).
-    If ADMIN_TELEGRAM_IDS is not configured, authenticated shop users are permitted by default.
+    Fails closed (False) when ADMIN_TELEGRAM_IDS is unset unless ALLOW_DEFAULT_OWNER=true.
     """
     if not telegram_id or not isinstance(telegram_id, str):
         return False
-        
+
     admin_env = os.getenv("ADMIN_TELEGRAM_IDS", "").strip()
     if not admin_env:
-        # Default policy: allow authenticated shop users if no explicit admin whitelist is set
-        return True
-        
+        return os.getenv("ALLOW_DEFAULT_OWNER", "false").strip().lower() in ("true", "1", "yes")
+
     admins = {tid.strip() for tid in admin_env.split(",") if tid.strip()}
     return str(telegram_id).strip() in admins
 
@@ -146,7 +147,8 @@ def validate_safe_workspace_path(
     file_path: Optional[str],
     default_dir: str = "generated_docs",
     allowed_dirs: Optional[List[str]] = None,
-    allow_create_dir: bool = True
+    allow_create_dir: bool = True,
+    allow_temp: Optional[bool] = None,
 ) -> Tuple[bool, str, Optional[str]]:
     """
     Validate that file_path is strictly confined to allowed workspace directories.
@@ -157,7 +159,8 @@ def validate_safe_workspace_path(
         return False, "", "File path cannot be empty."
 
     raw_path = file_path.strip()
-    if "\x00" in raw_path or ".." in raw_path:
+    path_parts = raw_path.replace("\\", "/").split("/")
+    if "\x00" in raw_path or ".." in path_parts:
         return False, "", "Path traversal attempts ('..') or null bytes are strictly forbidden."
 
     if allowed_dirs is None:
@@ -175,15 +178,18 @@ def validate_safe_workspace_path(
             norm = os.path.join(default_dir, norm)
         target_abs = os.path.realpath(os.path.join(cwd, norm))
 
-    # Verify containment in allowed directories or system temp (handling cross-drive comparisons on Windows)
-    import tempfile
+    # Verify containment strictly in allowed workspace dirs (system temp disabled by default)
     is_safe = False
+    if allow_temp is None:
+        allow_temp = os.getenv("ALLOW_TEMP_WORKSPACE_PATHS", "false").strip().lower() in ("true", "1", "yes")
     try:
         target_drive = os.path.splitdrive(target_abs)[0].lower()
-        sys_temp = os.path.realpath(tempfile.gettempdir())
-        if os.path.splitdrive(sys_temp)[0].lower() == target_drive:
-            if os.path.commonpath([sys_temp, target_abs]) == sys_temp:
-                is_safe = True
+        if allow_temp:
+            import tempfile
+            sys_temp = os.path.realpath(tempfile.gettempdir())
+            if os.path.splitdrive(sys_temp)[0].lower() == target_drive:
+                if os.path.commonpath([sys_temp, target_abs]) == sys_temp:
+                    is_safe = True
 
         if not is_safe:
             for ad in allowed_dirs:
@@ -229,7 +235,7 @@ def get_security_headers() -> Dict[str, str]:
         "X-Frame-Options": "DENY",
         "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
         "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
-        "X-XSS-Protection": "1; mode=block",
+        "X-XSS-Protection": "0",
         "Referrer-Policy": "no-referrer",
         "Permissions-Policy": "interest-cohort=()",
         "Access-Control-Allow-Origin": os.getenv("CORS_ALLOWED_ORIGIN", ""),
@@ -239,27 +245,35 @@ def get_security_headers() -> Dict[str, str]:
 
 
 def check_http_rate_limit(client_ip: str, max_reqs: int = 60, window_sec: int = 60) -> bool:
-    """In-memory rate limiter for HTTP health check endpoints (anti-DoS).
+    """Thread-safe in-memory rate limiter for HTTP health check endpoints (anti-DoS).
     Returns True if request is ALLOWED, False if RATE LIMITED.
     """
     now = time.time()
-    if len(_HTTP_IP_RATE_BUCKETS) >= MAX_HTTP_IPS_TRACKED:
-        # Prune expired IP records
-        expired_ips = [
-            ip for ip, timestamps in _HTTP_IP_RATE_BUCKETS.items()
-            if not timestamps or timestamps[-1] <= now - window_sec
-        ]
-        for ip in expired_ips:
-            _HTTP_IP_RATE_BUCKETS.pop(ip, None)
-
-    timestamps = _HTTP_IP_RATE_BUCKETS.setdefault(client_ip, [])
-    # Filter out entries older than window
     cutoff = now - window_sec
-    while timestamps and timestamps[0] <= cutoff:
-        timestamps.pop(0)
+    with _HTTP_RATE_LOCK:
+        if len(_HTTP_IP_RATE_BUCKETS) >= MAX_HTTP_IPS_TRACKED and client_ip not in _HTTP_IP_RATE_BUCKETS:
+            # Prune expired IP records first
+            expired_ips = [
+                ip for ip, timestamps in _HTTP_IP_RATE_BUCKETS.items()
+                if not timestamps or timestamps[-1] <= cutoff
+            ]
+            for ip in expired_ips:
+                _HTTP_IP_RATE_BUCKETS.pop(ip, None)
+            # If still saturated by fresh IPs, evict oldest active bucket to cap RAM
+            if len(_HTTP_IP_RATE_BUCKETS) >= MAX_HTTP_IPS_TRACKED:
+                oldest_ip = min(
+                    _HTTP_IP_RATE_BUCKETS.items(),
+                    key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+                )[0]
+                _HTTP_IP_RATE_BUCKETS.pop(oldest_ip, None)
 
-    if len(timestamps) >= max_reqs:
-        return False
+        timestamps = _HTTP_IP_RATE_BUCKETS.setdefault(client_ip, [])
+        # Filter out entries older than window
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.pop(0)
 
-    timestamps.append(now)
-    return True
+        if len(timestamps) >= max_reqs:
+            return False
+
+        timestamps.append(now)
+        return True

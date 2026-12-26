@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f766e" />
+  <meta name="description" content="Installable POS, Inventory, FEFO Expiry, Khata Ledger, GST/P&amp;L, and Operations Console for SuperMart AI Ops Agent." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SuperMart" />
+  <title>SuperMart Ops Console — PWA</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- Auth Gate / Mode Selection -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <img src="/icons/icon.svg" alt="SuperMart Ops" width="44" height="44" />
+        <div>
+          <h1>SuperMart Ops Console</h1>
+          <p class="muted">Installable Supermarket POS &amp; Operations PWA</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="stack-md" autocomplete="off">
+        <label class="field-group">
+          <span>Shop Name</span>
+          <input id="login-shop" type="text" class="field" placeholder="e.g. SuperMart Velachery" required maxlength="100" />
+        </label>
+        <label class="field-group">
+          <span>Shop Password</span>
+          <input id="login-pwd" type="password" class="field" placeholder="Enter shop password" required maxlength="128" />
+        </label>
+        <div id="login-error" class="inline-alert err hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary btn-block">Sign In to Live Store DB</button>
+      </form>
+
+      <div class="auth-divider"><span>or</span></div>
+
+      <button id="demo-mode-btn" type="button" class="btn btn-block">Open Offline Demo Workspace (20 Seeded SKUs)</button>
+      <p class="auth-note">Live sign-in uses HttpOnly HMAC sessions + CSRF protection against PostgreSQL. Demo mode persists locally in your browser without touching live store data.</p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="shell hidden">
+    <div id="drawer-backdrop" class="backdrop"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-head">
+        <div class="brand-row">
+          <img src="/icons/icon.svg" alt="SuperMart" width="32" height="32" />
+          <div class="min-w-0">
+            <div class="brand-title">SuperMart Ops</div>
+            <div id="sidebar-shop" class="brand-sub truncate">Store Console</div>
+          </div>
+        </div>
+        <button id="drawer-close" class="btn btn-sm mobile-only" aria-label="Close menu">&times;</button>
+      </div>
+
+      <div class="sidebar-meta">
+        <span id="mode-pill" class="pill pill-ok">Live DB</span>
+        <span id="net-pill" class="pill pill-ok">Online</span>
+        <span id="role-pill" class="pill">Owner</span>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+
+      <div class="sidebar-foot">
+        <button id="install-btn" class="btn btn-primary btn-sm btn-block hidden">Install App (PWA)</button>
+        <div class="row-gap">
+          <button id="theme-btn" class="btn btn-sm flex-1">Light Mode</button>
+          <button id="logout-btn" class="btn btn-sm flex-1">Sign Out</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <button id="drawer-open" class="btn btn-sm mobile-only" aria-label="Open menu">Menu</button>
+        <button id="cmd-open-btn" class="cmd-trigger" aria-label="Open quick command bar">
+          <span class="truncate">Quick command: &ldquo;2 Tata Salt&rdquo;, &ldquo;stock atta&rdquo;, &ldquo;low stock&rdquo;&hellip;</span>
+          <kbd class="desktop-only">Ctrl+K</kbd>
+        </button>
+        <button id="refresh-btn" class="btn btn-sm">Refresh</button>
+        <button id="quick-pos-btn" class="btn btn-primary btn-sm desktop-only">+ New Bill</button>
+      </header>
+
+      <div id="sw-update-banner" class="update-banner hidden">
+        <span>A newer version of SuperMart Ops Console is ready.</span>
+        <button id="sw-reload-btn" class="btn btn-primary btn-sm">Update Now</button>
+      </div>
+
+      <main id="main-view" class="main-view"></main>
+    </div>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Quick navigation"></nav>
+  </div>
+
+  <!-- Command Palette Modal -->
+  <div id="cmd-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Smart Command Bar">
+    <div class="modal-card">
+      <div class="modal-head">
+        <input id="cmd-input" type="text" class="field flex-1" placeholder="Type action (e.g. 'low stock', 'expiring', 'stock atta', '2 Tata Salt')" autocomplete="off" />
+        <button id="cmd-run-btn" class="btn btn-primary btn-sm">Run</button>
+        <button id="cmd-close-btn" class="btn btn-sm">&times;</button>
+      </div>
+      <div id="cmd-chips" class="chip-row"></div>
+    </div>
+  </div>
+
+  <!-- Action Modal -->
+  <div id="action-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div id="action-modal-body" class="modal-card stack-md"></div>
+  </div>
+
+  <!-- Toasts -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

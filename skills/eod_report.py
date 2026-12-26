@@ -41,8 +41,10 @@ def generate_end_of_day_report(date_str: Optional[str] = None) -> Dict[str, Any]
                    COALESCE(SUM(cgst + sgst), 0) AS total_tax,
                    COALESCE(SUM(total), 0) AS gross_total
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date = %s::date
-        """, (target_str,))
+            WHERE status = 'finalized'
+              AND finalized_at >= %s::date
+              AND finalized_at < (%s::date + INTERVAL '1 day')
+        """, (target_str, target_str))
         bill_stats = cur.fetchone()
 
         # 2. Payment Modes Breakdown (Drawer Cash vs UPI vs Card vs Khata)
@@ -51,9 +53,11 @@ def generate_end_of_day_report(date_str: Optional[str] = None) -> Dict[str, Any]
                    COUNT(*) AS count,
                    COALESCE(SUM(total), 0) AS total_amt
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date = %s::date
+            WHERE status = 'finalized'
+              AND finalized_at >= %s::date
+              AND finalized_at < (%s::date + INTERVAL '1 day')
             GROUP BY payment_mode
-        """, (target_str,))
+        """, (target_str, target_str))
         pay_rows = cur.fetchall()
         pay_map = {r["mode"].lower(): float(r["total_amt"]) for r in pay_rows}
 
@@ -69,8 +73,10 @@ def generate_end_of_day_report(date_str: Optional[str] = None) -> Dict[str, Any]
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
-        """, (target_str,))
+            WHERE b.status = 'finalized'
+              AND b.finalized_at >= %s::date
+              AND b.finalized_at < (%s::date + INTERVAL '1 day')
+        """, (target_str, target_str))
         profit_row = cur.fetchone()
         cogs = float(profit_row["cogs"])
         gross_profit = float(profit_row["profit"])
@@ -81,8 +87,10 @@ def generate_end_of_day_report(date_str: Optional[str] = None) -> Dict[str, Any]
         cur.execute("""
             SELECT COALESCE(SUM(amount), 0) AS recovered
             FROM khata_transactions
-            WHERE type = 'payment' AND created_at::date = %s::date
-        """, (target_str,))
+            WHERE type = 'payment'
+              AND created_at >= %s::date
+              AND created_at < (%s::date + INTERVAL '1 day')
+        """, (target_str, target_str))
         khata_recovered = float(cur.fetchone()["recovered"])
 
         # 5. Top 5 items sold today
@@ -91,11 +99,13 @@ def generate_end_of_day_report(date_str: Optional[str] = None) -> Dict[str, Any]
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
+            WHERE b.status = 'finalized'
+              AND b.finalized_at >= %s::date
+              AND b.finalized_at < (%s::date + INTERVAL '1 day')
             GROUP BY p.name, p.unit
             ORDER BY total_qty DESC
             LIMIT 5
-        """, (target_str,))
+        """, (target_str, target_str))
         top_items = cur.fetchall()
 
         # 6. Critical Low Stock Alerts

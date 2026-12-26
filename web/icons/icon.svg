@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SuperMart Ops">
+  <rect width="512" height="512" rx="96" fill="#0f766e"/>
+  <rect x="72" y="72" width="368" height="368" rx="76" fill="#115e59"/>
+  <path d="M144 190h224v192a24 24 0 0 1-24 24H168a24 24 0 0 1-24-24V190Z" fill="none" stroke="#f8fafc" stroke-width="26" stroke-linejoin="round"/>
+  <path d="M192 190v-24a64 64 0 0 1 128 0v24" fill="none" stroke="#f8fafc" stroke-width="26" stroke-linecap="round"/>
+  <path d="m204 294 36 36 68-74" fill="none" stroke="#6ee7b7" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

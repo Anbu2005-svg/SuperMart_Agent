@@ -102,17 +102,17 @@ def test_list_shops():
 
 
 def test_switch_active_shop():
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT shop_name FROM shops LIMIT 1")
-        row = cur.fetchone()
-        cur.close()
-        shop_name = row["shop_name"] if row else "Default Shop"
-    finally:
-        conn.close()
+    import uuid
+    shop_name = f"SwitchBranch_{uuid.uuid4().hex[:6]}"
+    shop_pwd = "SwitchPass#2026"
+    created = shop_manager.create_branch_shop("owner_switch_1", shop_name, shop_pwd)
+    assert created["status"] == "success"
 
-    res = shop_manager.switch_active_shop("test_user_123", shop_name)
+    # Missing or wrong password must be rejected
+    assert shop_manager.switch_active_shop("test_user_123", shop_name)["status"] == "unauthorized"
+    assert shop_manager.switch_active_shop("test_user_123", shop_name, password="WrongPassword!")["status"] == "unauthorized"
+
+    res = shop_manager.switch_active_shop("test_user_123", shop_name, password=shop_pwd)
     assert res["status"] == "success"
     assert res["shop_name"] == shop_name
 
@@ -175,9 +175,10 @@ def test_customer_feedback():
     assert "wa.me" in link_res["whatsapp_link"]
 
 
-def test_role_based_access():
+def test_role_based_access(monkeypatch):
     owner_tid = "owner_test_99"
     staff_tid = "staff_test_88"
+    monkeypatch.setenv("ADMIN_TELEGRAM_IDS", owner_tid)
 
     roles.set_user_role(owner_tid, owner_tid, "owner")
     set_staff = roles.set_user_role(owner_tid, staff_tid, "staff")

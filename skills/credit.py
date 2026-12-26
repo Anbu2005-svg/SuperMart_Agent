@@ -4,16 +4,22 @@ from db.models import get_db_connection, immediate_transaction
 from skills.audit import _log_event
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _get_customer_by_name(conn, name: str) -> Optional[Any]:
     if not name or not isinstance(name, str):
         return None
     clean = name.strip()
+    if not clean:
+        return None
     cur = conn.cursor()
     # 1. Exact match first
     cur.execute("SELECT * FROM customers WHERE LOWER(name) = LOWER(%s)", (clean,))
     row = cur.fetchone()
     if not row:
-        escaped = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        escaped = _escape_like(clean)
         cur.execute("SELECT * FROM customers WHERE name ILIKE %s ORDER BY LENGTH(name) ASC LIMIT 1", (f"%{escaped}%",))
         row = cur.fetchone()
     cur.close()
@@ -22,7 +28,9 @@ def _get_customer_by_name(conn, name: str) -> Optional[Any]:
 
 def charge_khata(customer_name: str, amount: float, bill_id: Optional[str] = None) -> Dict[str, Any]:
     """Add a credit charge to a customer's khata ledger. Enforces credit limit if set (>0)."""
-    if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0:
+    if not customer_name or not isinstance(customer_name, str) or not customer_name.strip():
+        return {"status": "error", "error_type": "CustomerNotFound", "message": "Customer name cannot be empty."}
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool) or not math.isfinite(amount) or amount <= 0:
         return {"status": "error", "message": "Charge amount must be a positive finite number."}
 
     conn = get_db_connection()
@@ -34,8 +42,8 @@ def charge_khata(customer_name: str, amount: float, bill_id: Optional[str] = Non
             cur.execute("SELECT * FROM customers WHERE LOWER(name) = LOWER(%s) FOR UPDATE", (clean_cust,))
             customer = cur.fetchone()
             if not customer:
-                escaped = clean_cust.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                cur.execute("SELECT * FROM customers WHERE name ILIKE %s FOR UPDATE ORDER BY LENGTH(name) ASC LIMIT 1", (f"%{escaped}%",))
+                escaped = _escape_like(clean_cust)
+                cur.execute("SELECT * FROM customers WHERE name ILIKE %s ORDER BY LENGTH(name) ASC LIMIT 1 FOR UPDATE", (f"%{escaped}%",))
                 customer = cur.fetchone()
 
             if not customer:
@@ -97,7 +105,9 @@ def charge_khata(customer_name: str, amount: float, bill_id: Optional[str] = Non
 
 def record_payment(customer_name: str, amount: float) -> Dict[str, Any]:
     """Record a credit repayment from a customer to reduce their khata balance."""
-    if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount <= 0:
+    if not customer_name or not isinstance(customer_name, str) or not customer_name.strip():
+        return {"status": "error", "error_type": "CustomerNotFound", "message": "Customer name cannot be empty."}
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool) or not math.isfinite(amount) or amount <= 0:
         return {"status": "error", "message": "Payment amount must be a positive finite number."}
 
     conn = get_db_connection()
@@ -108,8 +118,8 @@ def record_payment(customer_name: str, amount: float) -> Dict[str, Any]:
             cur.execute("SELECT * FROM customers WHERE LOWER(name) = LOWER(%s) FOR UPDATE", (clean_cust,))
             customer = cur.fetchone()
             if not customer:
-                escaped = clean_cust.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                cur.execute("SELECT * FROM customers WHERE name ILIKE %s FOR UPDATE ORDER BY LENGTH(name) ASC LIMIT 1", (f"%{escaped}%",))
+                escaped = _escape_like(clean_cust)
+                cur.execute("SELECT * FROM customers WHERE name ILIKE %s ORDER BY LENGTH(name) ASC LIMIT 1 FOR UPDATE", (f"%{escaped}%",))
                 customer = cur.fetchone()
 
             if not customer:
@@ -224,15 +234,25 @@ def list_all_khata() -> Dict[str, Any]:
 
 def set_credit_limit(customer_name: str, credit_limit: float) -> Dict[str, Any]:
     """Set or update a customer's credit limit. Use 0 for unlimited."""
-    if not isinstance(credit_limit, (int, float)) or not math.isfinite(credit_limit) or credit_limit < 0:
+    if not customer_name or not isinstance(customer_name, str) or not customer_name.strip():
+        return {"status": "error", "error_type": "CustomerNotFound", "message": "Customer name cannot be empty."}
+    if not isinstance(credit_limit, (int, float)) or isinstance(credit_limit, bool) or not math.isfinite(credit_limit) or credit_limit < 0:
         return {"status": "error", "message": "Credit limit must be a non-negative finite number."}
 
     conn = get_db_connection()
     try:
         with immediate_transaction(conn):
             cur = conn.cursor()
-            cur.execute("SELECT * FROM customers WHERE name ILIKE %s FOR UPDATE", (f"%{customer_name.strip()}%",))
+            clean_cust = customer_name.strip()
+            cur.execute("SELECT * FROM customers WHERE LOWER(name) = LOWER(%s) FOR UPDATE", (clean_cust,))
             customer = cur.fetchone()
+            if not customer:
+                escaped = _escape_like(clean_cust)
+                cur.execute(
+                    "SELECT * FROM customers WHERE name ILIKE %s ORDER BY LENGTH(name) ASC LIMIT 1 FOR UPDATE",
+                    (f"%{escaped}%",),
+                )
+                customer = cur.fetchone()
             if not customer:
                 return {
                     "status": "error",

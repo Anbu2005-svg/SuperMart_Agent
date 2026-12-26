@@ -20,11 +20,13 @@ def daily_summary(date_str: Optional[str] = None) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        # Finalized bills on date
+        # Finalized bills on date (sargable half-open range uses idx_bills_finalized_at)
         cur.execute("""
-            SELECT * FROM bills
-            WHERE status = 'finalized' AND finalized_at::date = %s::date
-        """, (target_date,))
+            SELECT total, subtotal, cgst, sgst, payment_mode FROM bills
+            WHERE status = 'finalized'
+              AND finalized_at >= %s::date
+              AND finalized_at < (%s::date + INTERVAL '1 day')
+        """, (target_date, target_date))
         bills = cur.fetchall()
 
         total_bills = len(bills)
@@ -47,11 +49,13 @@ def daily_summary(date_str: Optional[str] = None) -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
+            WHERE b.status = 'finalized'
+              AND b.finalized_at >= %s::date
+              AND b.finalized_at < (%s::date + INTERVAL '1 day')
             GROUP BY bi.sku_id, p.name, p.unit
             ORDER BY total_qty DESC
             LIMIT 5
-        """, (target_date,))
+        """, (target_date, target_date))
         top_items = cur.fetchall()
         cur.close()
 
@@ -106,7 +110,7 @@ def period_summary(days: int = 7) -> Dict[str, Any]:
                    COALESCE(SUM(cgst), 0) AS cgst,
                    COALESCE(SUM(sgst), 0) AS sgst
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date >= %s::date
+            WHERE status = 'finalized' AND finalized_at >= %s::date
         """, (start,))
         totals = cur.fetchone()
 
@@ -114,7 +118,7 @@ def period_summary(days: int = 7) -> Dict[str, Any]:
         cur.execute("""
             SELECT COALESCE(payment_mode, 'other') AS mode, SUM(total) AS mode_total
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date >= %s::date
+            WHERE status = 'finalized' AND finalized_at >= %s::date
             GROUP BY payment_mode
         """, (start,))
         pm_rows = cur.fetchall()
@@ -129,7 +133,7 @@ def period_summary(days: int = 7) -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
             GROUP BY p.sku_id, p.name, p.unit
             ORDER BY item_revenue DESC
             LIMIT 10
@@ -140,7 +144,7 @@ def period_summary(days: int = 7) -> Dict[str, Any]:
         cur.execute("""
             SELECT finalized_at::date AS day, SUM(total) AS day_revenue, COUNT(*) AS day_bills
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date >= %s::date
+            WHERE status = 'finalized' AND finalized_at >= %s::date
             GROUP BY day ORDER BY day ASC
         """, (start,))
         trend_rows = cur.fetchall()
@@ -195,7 +199,7 @@ def reorder_suggestions(velocity_days: int = 7, cover_days: int = 7) -> Dict[str
             SELECT bi.sku_id, SUM(bi.qty) AS sold
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
             GROUP BY bi.sku_id
         """, (start,))
         sold_map = {r["sku_id"]: float(r["sold"]) for r in cur.fetchall()}
@@ -276,7 +280,7 @@ def sales_forecast(days_history: int = 30, forecast_days: int = 7) -> Dict[str, 
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
               AND p.is_active = TRUE
             GROUP BY bi.sku_id, p.name, p.unit, p.quantity, p.reorder_level
             ORDER BY total_sold DESC
@@ -365,7 +369,7 @@ def profit_loss_report(days: int = 30) -> Dict[str, Any]:
                    COALESCE(SUM(total), 0) AS total_with_gst,
                    COUNT(*) AS bill_count
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date >= %s::date
+            WHERE status = 'finalized' AND finalized_at >= %s::date
         """, (start,))
         summary = cur.fetchone()
 
@@ -379,7 +383,7 @@ def profit_loss_report(days: int = 30) -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
             GROUP BY bi.sku_id, p.name, p.cost_price, p.mrp, p.unit
             ORDER BY gross_profit DESC
         """, (start,))
@@ -461,7 +465,7 @@ def customer_insights(days: int = 30, top_n: int = 10) -> Dict[str, Any]:
                    MAX(b.finalized_at) AS last_visit
             FROM customers c
             LEFT JOIN bills b ON b.customer_id = c.customer_id
-                AND b.status = 'finalized' AND b.finalized_at::date >= %s::date
+                AND b.status = 'finalized' AND b.finalized_at >= %s::date
             GROUP BY c.customer_id, c.name, c.phone, c.khata_balance
             HAVING COUNT(b.bill_id) > 0
             ORDER BY total_spend DESC
@@ -544,8 +548,10 @@ def daily_profit_dashboard(date_str: Optional[str] = None) -> Dict[str, Any]:
                        COALESCE(SUM(b.cgst + b.sgst), 0) as tax,
                        COALESCE(SUM(b.total), 0) as total_revenue
                 FROM bills b
-                WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
-            """, (day_val,))
+                WHERE b.status = 'finalized'
+                  AND b.finalized_at >= %s::date
+                  AND b.finalized_at < (%s::date + INTERVAL '1 day')
+            """, (day_val, day_val))
             summary_row = cur.fetchone()
 
             cur.execute("""
@@ -554,8 +560,10 @@ def daily_profit_dashboard(date_str: Optional[str] = None) -> Dict[str, Any]:
                 FROM bill_items bi
                 JOIN bills b ON bi.bill_id = b.bill_id
                 JOIN products p ON bi.sku_id = p.sku_id
-                WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
-            """, (day_val,))
+                WHERE b.status = 'finalized'
+                  AND b.finalized_at >= %s::date
+                  AND b.finalized_at < (%s::date + INTERVAL '1 day')
+            """, (day_val, day_val))
             cogs_row = cur.fetchone()
 
             rev = float(summary_row["revenue"])
@@ -585,10 +593,12 @@ def daily_profit_dashboard(date_str: Optional[str] = None) -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date = %s::date
+            WHERE b.status = 'finalized'
+              AND b.finalized_at >= %s::date
+              AND b.finalized_at < (%s::date + INTERVAL '1 day')
             GROUP BY p.category
             ORDER BY category_profit DESC
-        """, (target_str,))
+        """, (target_str, target_str))
         cat_rows = cur.fetchall()
 
         # Payment modes breakdown
@@ -597,10 +607,12 @@ def daily_profit_dashboard(date_str: Optional[str] = None) -> Dict[str, Any]:
                    COUNT(*) AS count,
                    COALESCE(SUM(total), 0) AS total_amount
             FROM bills
-            WHERE status = 'finalized' AND finalized_at::date = %s::date
+            WHERE status = 'finalized'
+              AND finalized_at >= %s::date
+              AND finalized_at < (%s::date + INTERVAL '1 day')
             GROUP BY payment_mode
             ORDER BY total_amount DESC
-        """, (target_str,))
+        """, (target_str, target_str))
         pay_rows = cur.fetchall()
         cur.close()
 
@@ -680,7 +692,7 @@ def category_sales_heatmap(days: int = 30) -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
             GROUP BY p.category, dow_num, day_name
             ORDER BY p.category, total_sales DESC
         """, (start,))
@@ -759,7 +771,7 @@ def business_health_score() -> Dict[str, Any]:
             FROM bill_items bi
             JOIN bills b ON bi.bill_id = b.bill_id
             JOIN products p ON bi.sku_id = p.sku_id
-            WHERE b.status = 'finalized' AND b.finalized_at::date >= %s::date
+            WHERE b.status = 'finalized' AND b.finalized_at >= %s::date
         """, (thirty_days_ago,))
         profit_row = cur.fetchone()
         rev = float(profit_row["rev"])
@@ -817,9 +829,9 @@ def business_health_score() -> Dict[str, Any]:
         # 4. Sales Velocity (this 7 days vs previous 7 days)
         last_7_days = (date.today() - timedelta(days=7)).isoformat()
         prev_7_days = (date.today() - timedelta(days=14)).isoformat()
-        cur.execute("SELECT COALESCE(SUM(total), 0) FROM bills WHERE status = 'finalized' AND finalized_at::date >= %s::date", (last_7_days,))
+        cur.execute("SELECT COALESCE(SUM(total), 0) FROM bills WHERE status = 'finalized' AND finalized_at >= %s::date", (last_7_days,))
         recent_7_rev = float(cur.fetchone()["coalesce"])
-        cur.execute("SELECT COALESCE(SUM(total), 0) FROM bills WHERE status = 'finalized' AND finalized_at::date >= %s::date AND finalized_at::date < %s::date", (prev_7_days, last_7_days))
+        cur.execute("SELECT COALESCE(SUM(total), 0) FROM bills WHERE status = 'finalized' AND finalized_at >= %s::date AND finalized_at < %s::date", (prev_7_days, last_7_days))
         prev_7_rev = float(cur.fetchone()["coalesce"])
         cur.close()
 

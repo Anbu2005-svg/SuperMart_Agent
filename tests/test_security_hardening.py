@@ -21,8 +21,8 @@ from agent.harness import validate_gstin
 def test_pbkdf2_hashing_and_verification():
     pwd = "SecureSupermarketPassword2026!"
     h = _hash_password(pwd)
-    assert h.startswith("pbkdf2$")
-    assert len(h.split("$")) == 3
+    assert h.startswith("pbkdf2_sha256$600000$")
+    assert len(h.split("$")) == 4
 
     valid, needs_upgrade = _verify_password(pwd, h)
     assert valid is True
@@ -290,6 +290,10 @@ def test_admin_access_control(monkeypatch):
     assert is_admin_user("98765432") is True
     assert is_admin_user("11111111") is False
     assert is_admin_user(None) is False
+    # Fail-closed when ADMIN_TELEGRAM_IDS is unset
+    monkeypatch.delenv("ADMIN_TELEGRAM_IDS", raising=False)
+    monkeypatch.delenv("ALLOW_DEFAULT_OWNER", raising=False)
+    assert is_admin_user("12345678") is False
 
 
 def test_http_security_headers_and_cors():
@@ -298,7 +302,7 @@ def test_http_security_headers_and_cors():
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert headers["X-Frame-Options"] == "DENY"
     assert "default-src 'none'" in headers["Content-Security-Policy"]
-    assert headers["X-XSS-Protection"] == "1; mode=block"
+    assert headers["X-XSS-Protection"] == "0"
     assert "Access-Control-Allow-Origin" in headers
     assert "OPTIONS" in headers["Access-Control-Allow-Methods"]
 
@@ -343,6 +347,11 @@ def test_safe_workspace_path_validation():
     # Paths outside allowed dirs are blocked
     ok_out, _, err_out = validate_safe_workspace_path("C:/Windows/System32/cmd.exe")
     assert ok_out is False
+
+    # System temp dir is blocked by default (fail-closed)
+    import tempfile
+    ok_tmp, _, _ = validate_safe_workspace_path(os.path.join(tempfile.gettempdir(), "outside.txt"))
+    assert ok_tmp is False
 
 
 def test_password_strength_hardening():

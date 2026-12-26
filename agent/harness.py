@@ -2,7 +2,8 @@ import os
 import re
 import json
 import logging
-from typing import Dict, Any, List, Callable
+import threading
+from typing import Dict, Any, List, Callable, Tuple
 from openai import OpenAI
 
 from skills import (
@@ -66,11 +67,19 @@ else:
 
 # Track which key is currently active (index into _API_KEYS)
 _active_key_index = 0
+_CLIENT_CACHE: Dict[Tuple[str, str], OpenAI] = {}
+_CLIENT_CACHE_LOCK = threading.Lock()
 
 
 def _build_client(api_key: str) -> OpenAI:
-    """Build an OpenAI-compatible client pointing at the configured base URL."""
-    return OpenAI(api_key=api_key, base_url=API_BASE_URL)
+    """Return a cached thread-safe OpenAI-compatible client (reuses HTTP/TLS pool)."""
+    cache_key = (api_key, API_BASE_URL)
+    with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(cache_key)
+        if client is None:
+            client = OpenAI(api_key=api_key, base_url=API_BASE_URL, timeout=60.0)
+            _CLIENT_CACHE[cache_key] = client
+        return client
 
 
 def get_llm_client() -> OpenAI:
@@ -1621,8 +1630,8 @@ TOOLS_SCHEMA = [
                 "properties": {
                     "shop_name": {"type": "string", "description": "Unique name of the branch"},
                     "password": {"type": "string", "description": "Admin password for the branch"},
-                    "shop_address": {"type": "string", "description": "Physical address of branch"},
-                    "shop_gstin": {"type": "string", "description": "GSTIN of branch"}
+                    "address": {"type": "string", "description": "Physical address of branch"},
+                    "gstin": {"type": "string", "description": "GSTIN of branch"}
                 },
                 "required": ["shop_name", "password"]
             }
@@ -1650,7 +1659,8 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "customer_name": {"type": "string", "description": "Customer name"},
-                    "phone_number": {"type": "string", "description": "Customer phone number"}
+                    "bill_id": {"type": "string", "description": "Optional bill ID to reference"},
+                    "phone": {"type": "string", "description": "Customer phone number"}
                 },
                 "required": ["customer_name"]
             }
@@ -1919,7 +1929,8 @@ TOOLS_SCHEMA = [
                 "properties": {
                     "image_bytes_or_path": {"type": "string", "description": "File path to invoice photo or receipt image"},
                     "raw_text_hint": {"type": "string", "description": "Optional raw invoice text transcript"}
-                }
+                },
+                "required": ["image_bytes_or_path"]
             }
         }
     },

@@ -1,5 +1,6 @@
 import math
 import uuid
+from datetime import datetime
 from typing import Dict, Any, List, Optional
 from db.models import get_db_connection, immediate_transaction
 from skills.audit import _log_event
@@ -43,13 +44,20 @@ def start_bill(customer_name: Optional[str] = None) -> Dict[str, Any]:
         customer_id = None
         with immediate_transaction(conn):
             cur = conn.cursor()
-            if customer_name:
-                cur.execute("SELECT customer_id FROM customers WHERE name ILIKE %s", (f"%{customer_name.strip()}%",))
+            if customer_name and str(customer_name).strip():
+                clean_cust = str(customer_name).strip()
+                cur.execute("SELECT customer_id FROM customers WHERE LOWER(name) = LOWER(%s)", (clean_cust,))
                 cust = cur.fetchone()
+                if not cust:
+                    cur.execute(
+                        "SELECT customer_id FROM customers WHERE name ILIKE %s ORDER BY LENGTH(name) ASC LIMIT 1",
+                        (f"%{_escape_like(clean_cust)}%",),
+                    )
+                    cust = cur.fetchone()
                 if cust:
                     customer_id = cust["customer_id"]
                 else:
-                    cur.execute("INSERT INTO customers (name) VALUES (%s) RETURNING customer_id", (customer_name.strip(),))
+                    cur.execute("INSERT INTO customers (name) VALUES (%s) RETURNING customer_id", (clean_cust,))
                     customer_id = cur.fetchone()["customer_id"]
 
             cur.execute("""
@@ -71,8 +79,15 @@ def start_bill(customer_name: Optional[str] = None) -> Dict[str, Any]:
         conn.close()
 
 
+def _escape_like(value: str) -> str:
+    """Escape SQL LIKE/ILIKE metacharacters so user input matches literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _resolve_sku(conn, sku_or_name: str) -> Dict[str, Any]:
     """Helper to resolve SKU ID or product name to a product record or multiple matches."""
+    if not sku_or_name or not isinstance(sku_or_name, str) or not sku_or_name.strip():
+        return {"status": "not_found", "product": None}
     should_close = False
     if hasattr(conn, "cursor"):
         cur = conn.cursor()
@@ -80,25 +95,41 @@ def _resolve_sku(conn, sku_or_name: str) -> Dict[str, Any]:
     else:
         cur = conn
 
+    clean = sku_or_name.strip()
+
     # 1. Search by exact SKU ID
-    cur.execute("SELECT * FROM products WHERE sku_id = %s AND is_active = TRUE", (sku_or_name.strip(),))
+    cur.execute("SELECT * FROM products WHERE sku_id = %s AND is_active = TRUE", (clean,))
     product = cur.fetchone()
     if product:
         if should_close:
             cur.close()
         return {"status": "single", "product": product}
 
-    # 2. Search by exact name (case-insensitive)
-    cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE", (sku_or_name.strip(),))
+    # 2. Search by exact name (case-insensitive, literal match)
+    cur.execute("SELECT * FROM products WHERE LOWER(name) = LOWER(%s) AND is_active = TRUE", (clean,))
     product = cur.fetchone()
     if product:
         if should_close:
             cur.close()
         return {"status": "single", "product": product}
 
-    # 3. Search by substring/prefix
-    cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE ORDER BY name ASC", (f"%{sku_or_name.strip()}%",))
+    # 3. Search by escaped substring/prefix
+    cur.execute(
+        "SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE ORDER BY name ASC",
+        (f"%{_escape_like(clean)}%",),
+    )
     matches = cur.fetchall()
+    if not matches:
+        # 4. Token-AND fallback so e.g. "Tata Salt 1kg" matches "Tata Iodized Salt 1kg"
+        tokens = [t for t in clean.split() if any(ch.isalnum() for ch in t)][:6]
+        if len(tokens) >= 2:
+            clauses = " AND ".join(["name ILIKE %s"] * len(tokens))
+            tok_params = tuple(f"%{_escape_like(t)}%" for t in tokens)
+            cur.execute(
+                f"SELECT * FROM products WHERE {clauses} AND is_active = TRUE ORDER BY name ASC",
+                tok_params,
+            )
+            matches = cur.fetchall()
     if should_close:
         cur.close()
 
@@ -438,212 +469,231 @@ def finalize_bill(
     if payment_mode not in ["cash", "upi", "card", "khata"]:
         return {"status": "error", "message": "Invalid payment mode. Must be cash, upi, card, or khata."}
 
+    clean_bill_id = (bill_id or "").strip()
+    if not clean_bill_id:
+        return {"status": "error", "message": "Bill ID cannot be empty."}
+
+    class _AlreadyFinalized(Exception):
+        pass
+
+    already_finalized = False
+    final_preview = None
     conn = get_db_connection()
     try:
-        with immediate_transaction(conn):
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM bills WHERE bill_id = %s", (bill_id.strip(),))
-            bill = cur.fetchone()
-            if not bill:
-                return {"status": "error", "message": f"Bill '{bill_id}' not found."}
-            if bill["status"] == "finalized":
-                cur.close()
-                return preview_bill(bill_id)
-            if bill["status"] == "voided":
-                return {"status": "error", "message": f"Bill '{bill_id}' has been voided."}
-
-            cur.execute("SELECT * FROM bill_items WHERE bill_id = %s", (bill_id.strip(),))
-            items = cur.fetchall()
-            if not items:
-                return {"status": "error", "message": "Cannot finalize an empty bill. Add items first."}
-
-            # ── 1. Oversell guard with row locks ──
-            subtotal = 0.0
-            cgst_total = 0.0
-            sgst_total = 0.0
-            item_stock_before: Dict[str, Any] = {}
-
-            for item in items:
-                cur.execute("SELECT * FROM products WHERE sku_id = %s FOR UPDATE", (item["sku_id"],))
-                product = cur.fetchone()
-                if not product:
-                    raise ValueError(f"Product SKU {item['sku_id']} missing during finalization.")
-
-                if product["quantity"] < item["qty"]:
-                    return {
-                        "status": "error",
-                        "error_type": "OversellGuardError",
-                        "message": f"Oversell Guard Triggered: Cannot sell {item['qty']} units of '{product['name']}'. Current stock is only {product['quantity']}."
-                    }
-
-                item_stock_before[item["sku_id"]] = {"qty": product["quantity"], "name": product["name"]}
-
-                line_subtotal = round(item["qty"] * item["unit_price"], 2)
-                gst_info = _calculate_gst(line_subtotal, item["gst_slab"])
-                subtotal += gst_info["subtotal"]
-                cgst_total += gst_info["cgst"]
-                sgst_total += gst_info["sgst"]
-
-            grand_total = round(subtotal + cgst_total + sgst_total, 2)
-
-            # ── 2. Khata validation (customer + credit limit) ──
-            cust = None
-            if payment_mode == "khata":
-                if not bill["customer_id"]:
-                    return {
-                        "status": "error",
-                        "error_type": "KhataCustomerRequired",
-                        "message": "Cannot finalize bill with payment mode 'khata' without an associated customer."
-                    }
-                cur.execute("SELECT * FROM customers WHERE customer_id = %s FOR UPDATE", (bill["customer_id"],))
-                cust = cur.fetchone()
-                if not cust:
-                    return {"status": "error", "message": "Khata customer not found in customer ledger."}
-
-                credit_limit = cust.get("credit_limit") or 0
-                if credit_limit > 0 and (cust["khata_balance"] + grand_total) > credit_limit:
-                    return {
-                        "status": "error",
-                        "error_type": "CreditLimitExceeded",
-                        "message": (f"Credit limit exceeded for {cust['name']}. Limit: ₹{credit_limit:.2f}, "
-                                    f"Current: ₹{cust['khata_balance']:.2f}, This bill: ₹{grand_total:.2f}, "
-                                    f"Would become: ₹{cust['khata_balance'] + grand_total:.2f}")
-                    }
-
-            # ── 3. Decrement stock + FEFO batch consumption ──
-            for item in items:
-                cur.execute("""
-                    UPDATE products
-                    SET quantity = quantity - %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE sku_id = %s
-                """, (item["qty"], item["sku_id"]))
-
-                # FEFO: consume batch rows nearest-expiry-first if batch data exists for this SKU
-                remaining = item["qty"]
-                cur.execute("""
-                    SELECT batch_id FROM stock_batches
-                    WHERE sku_id = %s AND qty_remaining > 0
-                    ORDER BY expiry_date NULLS LAST, received_at ASC
-                    FOR UPDATE
-                """, (item["sku_id"],))
-                batch_rows = cur.fetchall()
-                for row in batch_rows:
-                    if remaining <= 0:
-                        break
-                    cur.execute("SELECT qty_remaining FROM stock_batches WHERE batch_id = %s FOR UPDATE", (row["batch_id"],))
-                    b = cur.fetchone()
-                    take = min(b["qty_remaining"], remaining)
-                    cur.execute("UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s",
-                                (take, row["batch_id"]))
-                    remaining -= take
-
-                before = item_stock_before[item["sku_id"]]
-                _log_event(conn, "STOCK_DECREMENTED", "product", item["sku_id"],
-                           details={"product_name": before["name"], "bill_id": bill_id.strip(),
-                                    "qty_sold": item["qty"]},
-                           old_value=before["qty"], new_value=before["qty"] - item["qty"])
-
-            # ── 4. Khata ledger charge ──
-            if payment_mode == "khata" and cust:
-                cur.execute("""
-                    INSERT INTO khata_transactions (customer_id, type, amount, bill_id)
-                    VALUES (%s, 'charge', %s, %s)
-                """, (bill["customer_id"], grand_total, bill_id.strip()))
-
-                cur.execute("""
-                    UPDATE customers
-                    SET khata_balance = khata_balance + %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE customer_id = %s
-                """, (grand_total, bill["customer_id"]))
-
-                _log_event(conn, "KHATA_CHARGED", "customer", cust["name"],
-                           details={"amount": grand_total, "bill_id": bill_id.strip()},
-                           old_value=cust["khata_balance"],
-                           new_value=cust["khata_balance"] + grand_total)
-
-            # ── 5. Sequential invoice number (guaranteed race-free via PostgreSQL sequence) ──
-            try:
-                cur.execute("SELECT nextval('invoice_number_seq') AS next_num")
-                next_invoice_number = cur.fetchone()["next_num"]
-            except Exception:
-                # Fallback if sequence is not yet initialized on existing database
-                cur.execute("SELECT COALESCE(MAX(invoice_number), 0) + 1 AS next_num FROM bills")
-                next_invoice_number = cur.fetchone()["next_num"]
-
-            shop_pos = None
-            try:
-                cur.execute("SELECT place_of_supply FROM shops ORDER BY shop_id LIMIT 1")
-                pos_row = cur.fetchone()
-                if pos_row:
-                    shop_pos = pos_row.get("place_of_supply")
-            except Exception:
-                pass
-
-            # ── 6. Update Bill Status to Finalized ──
-            cur.execute("""
-                UPDATE bills
-                SET status = 'finalized',
-                    payment_mode = %s,
-                    payment_ref = %s,
-                    subtotal = %s,
-                    cgst = %s,
-                    sgst = %s,
-                    total = %s,
-                    invoice_number = %s,
-                    place_of_supply = %s,
-                    finalized_at = CURRENT_TIMESTAMP
-                WHERE bill_id = %s
-            """, (payment_mode, payment_ref, round(subtotal, 2), round(cgst_total, 2),
-                  round(sgst_total, 2), grand_total, next_invoice_number, shop_pos, bill_id.strip()))
-
-            customer_name = None
-            if bill["customer_id"]:
-                cur.execute("SELECT name FROM customers WHERE customer_id = %s", (bill["customer_id"],))
-                cust_row = cur.fetchone()
-                customer_name = cust_row["name"] if cust_row else None
-
-            _log_event(conn, "BILL_FINALIZED", "bill", bill_id,
-                       details={"payment_mode": payment_mode, "grand_total": grand_total,
-                                "customer_name": customer_name, "invoice_number": next_invoice_number})
-            cur.close()
-
-        # Post-commit: low stock alerts (separate read-only query, safe outside txn)
-        low_stock_alerts = _fetch_low_stock_alerts()
-
-        final_preview = preview_bill(bill_id)
-        final_preview["total"] = grand_total
-        final_preview["message"] = f"Bill {bill_id} finalized successfully! Invoice #{next_invoice_number}. Total: ₹{grand_total} ({payment_mode.upper()})."
-
-        # Auto-generate dynamic UPI QR code when payment mode is UPI
-        if payment_mode == "upi" and grand_total > 0:
-            try:
-                from skills.upi import generate_upi_qr_code
-                upi_res = generate_upi_qr_code(amount=grand_total, bill_id=bill_id)
-                if upi_res.get("status") == "success":
-                    final_preview["upi_qr"] = upi_res["upi_uri"]
-                    final_preview["file_path"] = upi_res["file_path"]
-            except Exception:
-                pass
-
-        # Generate WhatsApp digital receipt link
         try:
-            from skills.whatsapp import generate_whatsapp_bill_link
-            wa_res = generate_whatsapp_bill_link(bill_id)
-            if wa_res.get("status") == "success":
-                final_preview["whatsapp_url"] = wa_res["whatsapp_url"]
+            with immediate_transaction(conn):
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM bills WHERE bill_id = %s FOR UPDATE", (clean_bill_id,))
+                bill = cur.fetchone()
+                if not bill:
+                    return {"status": "error", "message": f"Bill '{clean_bill_id}' not found."}
+                if bill["status"] == "finalized":
+                    cur.close()
+                    raise _AlreadyFinalized()
+                if bill["status"] == "voided":
+                    return {"status": "error", "message": f"Bill '{clean_bill_id}' has been voided."}
+
+                cur.execute("SELECT * FROM bill_items WHERE bill_id = %s ORDER BY sku_id ASC", (clean_bill_id,))
+                items = cur.fetchall()
+                if not items:
+                    return {"status": "error", "message": "Cannot finalize an empty bill. Add items first."}
+
+                # ── 1. Oversell guard with row locks ──
+                subtotal = 0.0
+                cgst_total = 0.0
+                sgst_total = 0.0
+                item_stock_before: Dict[str, Any] = {}
+
+                for item in items:
+                    cur.execute("SELECT * FROM products WHERE sku_id = %s FOR UPDATE", (item["sku_id"],))
+                    product = cur.fetchone()
+                    if not product:
+                        raise ValueError(f"Product SKU {item['sku_id']} missing during finalization.")
+
+                    if product["quantity"] < item["qty"]:
+                        return {
+                            "status": "error",
+                            "error_type": "OversellGuardError",
+                            "message": f"Oversell Guard Triggered: Cannot sell {item['qty']} units of '{product['name']}'. Current stock is only {product['quantity']}."
+                        }
+
+                    item_stock_before[item["sku_id"]] = {"qty": product["quantity"], "name": product["name"]}
+
+                    line_subtotal = round(item["qty"] * item["unit_price"], 2)
+                    gst_info = _calculate_gst(line_subtotal, item["gst_slab"])
+                    subtotal += gst_info["subtotal"]
+                    cgst_total += gst_info["cgst"]
+                    sgst_total += gst_info["sgst"]
+
+                grand_total = round(subtotal + cgst_total + sgst_total, 2)
+
+                # ── 2. Khata validation (customer + credit limit) ──
+                cust = None
+                if payment_mode == "khata":
+                    if not bill["customer_id"]:
+                        return {
+                            "status": "error",
+                            "error_type": "KhataCustomerRequired",
+                            "message": "Cannot finalize bill with payment mode 'khata' without an associated customer."
+                        }
+                    cur.execute("SELECT * FROM customers WHERE customer_id = %s FOR UPDATE", (bill["customer_id"],))
+                    cust = cur.fetchone()
+                    if not cust:
+                        return {"status": "error", "message": "Khata customer not found in customer ledger."}
+
+                    credit_limit = cust.get("credit_limit") or 0
+                    if credit_limit > 0 and (cust["khata_balance"] + grand_total) > credit_limit:
+                        return {
+                            "status": "error",
+                            "error_type": "CreditLimitExceeded",
+                            "message": (f"Credit limit exceeded for {cust['name']}. Limit: ₹{credit_limit:.2f}, "
+                                        f"Current: ₹{cust['khata_balance']:.2f}, This bill: ₹{grand_total:.2f}, "
+                                        f"Would become: ₹{cust['khata_balance'] + grand_total:.2f}")
+                        }
+
+                # ── 3. Decrement stock + FEFO batch consumption ──
+                for item in items:
+                    cur.execute("""
+                        UPDATE products
+                        SET quantity = quantity - %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE sku_id = %s
+                    """, (item["qty"], item["sku_id"]))
+
+                    # FEFO: lock & fetch batch rows nearest-expiry-first in a single query (no N+1)
+                    remaining = item["qty"]
+                    cur.execute("""
+                        SELECT batch_id, qty_remaining FROM stock_batches
+                        WHERE sku_id = %s AND qty_remaining > 0
+                        ORDER BY expiry_date NULLS LAST, received_at ASC
+                        FOR UPDATE
+                    """, (item["sku_id"],))
+                    batch_rows = cur.fetchall()
+                    for row in batch_rows:
+                        if remaining <= 0:
+                            break
+                        take = min(row["qty_remaining"], remaining)
+                        cur.execute(
+                            "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s",
+                            (take, row["batch_id"]),
+                        )
+                        remaining -= take
+
+                    before = item_stock_before[item["sku_id"]]
+                    _log_event(conn, "STOCK_DECREMENTED", "product", item["sku_id"],
+                               details={"product_name": before["name"], "bill_id": clean_bill_id,
+                                        "qty_sold": item["qty"]},
+                               old_value=before["qty"], new_value=before["qty"] - item["qty"])
+
+                # ── 4. Khata ledger charge ──
+                if payment_mode == "khata" and cust:
+                    cur.execute("""
+                        INSERT INTO khata_transactions (customer_id, type, amount, bill_id)
+                        VALUES (%s, 'charge', %s, %s)
+                    """, (bill["customer_id"], grand_total, clean_bill_id))
+
+                    cur.execute("""
+                        UPDATE customers
+                        SET khata_balance = khata_balance + %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE customer_id = %s
+                    """, (grand_total, bill["customer_id"]))
+
+                    _log_event(conn, "KHATA_CHARGED", "customer", cust["name"],
+                               details={"amount": grand_total, "bill_id": clean_bill_id},
+                               old_value=cust["khata_balance"],
+                               new_value=cust["khata_balance"] + grand_total)
+
+                # ── 5. Sequential invoice number (guaranteed race-free via PostgreSQL sequence) ──
+                cur.execute("SAVEPOINT sp_inv_seq")
+                try:
+                    cur.execute("SELECT nextval('invoice_number_seq') AS next_num")
+                    next_invoice_number = cur.fetchone()["next_num"]
+                    cur.execute("RELEASE SAVEPOINT sp_inv_seq")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_inv_seq")
+                    # Fallback if sequence is not yet initialized on existing database
+                    cur.execute("SELECT COALESCE(MAX(invoice_number), 0) + 1 AS next_num FROM bills")
+                    next_invoice_number = cur.fetchone()["next_num"]
+
+                shop_pos = None
+                cur.execute("SAVEPOINT sp_shop_pos")
+                try:
+                    cur.execute("SELECT place_of_supply FROM shops ORDER BY shop_id LIMIT 1")
+                    pos_row = cur.fetchone()
+                    cur.execute("RELEASE SAVEPOINT sp_shop_pos")
+                    if pos_row:
+                        shop_pos = pos_row.get("place_of_supply")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_shop_pos")
+
+                # ── 6. Update Bill Status to Finalized ──
+                cur.execute("""
+                    UPDATE bills
+                    SET status = 'finalized',
+                        payment_mode = %s,
+                        payment_ref = %s,
+                        subtotal = %s,
+                        cgst = %s,
+                        sgst = %s,
+                        total = %s,
+                        invoice_number = %s,
+                        place_of_supply = %s,
+                        finalized_at = CURRENT_TIMESTAMP
+                    WHERE bill_id = %s
+                """, (payment_mode, payment_ref, round(subtotal, 2), round(cgst_total, 2),
+                      round(sgst_total, 2), grand_total, next_invoice_number, shop_pos, clean_bill_id))
+
+                customer_name = None
+                if bill["customer_id"]:
+                    cur.execute("SELECT name FROM customers WHERE customer_id = %s", (bill["customer_id"],))
+                    cust_row = cur.fetchone()
+                    customer_name = cust_row["name"] if cust_row else None
+
+                _log_event(conn, "BILL_FINALIZED", "bill", clean_bill_id,
+                           details={"payment_mode": payment_mode, "grand_total": grand_total,
+                                    "customer_name": customer_name, "invoice_number": next_invoice_number})
+                cur.close()
+        except _AlreadyFinalized:
+            already_finalized = True
+    finally:
+        conn.close()
+
+    if already_finalized:
+        return preview_bill(clean_bill_id)
+
+    # Post-commit: low stock alerts (separate read-only query, safe outside txn & after releasing pooled conn)
+    low_stock_alerts = _fetch_low_stock_alerts()
+
+    final_preview = preview_bill(clean_bill_id)
+    final_preview["total"] = grand_total
+    final_preview["message"] = f"Bill {clean_bill_id} finalized successfully! Invoice #{next_invoice_number}. Total: ₹{grand_total} ({payment_mode.upper()})."
+
+    # Auto-generate dynamic UPI QR code when payment mode is UPI
+    if payment_mode == "upi" and grand_total > 0:
+        try:
+            from skills.upi import generate_upi_qr_code
+            upi_res = generate_upi_qr_code(amount=grand_total, bill_id=clean_bill_id)
+            if upi_res.get("status") == "success":
+                final_preview["upi_qr"] = upi_res["upi_uri"]
+                final_preview["file_path"] = upi_res["file_path"]
         except Exception:
             pass
 
-        if low_stock_alerts:
-            alert_items_str = ", ".join([f"{item['name']} ({item['current_qty']} {item['unit']} left)" for item in low_stock_alerts])
-            final_preview["low_stock_warning"] = (
-                f"⚠️ LOW STOCK INTIMATION ALERT: {len(low_stock_alerts)} item(s) are at or below reorder level: {alert_items_str}. Please reorder soon!"
-            )
-            final_preview["low_stock_alerts"] = low_stock_alerts
-        return final_preview
+    # Generate WhatsApp digital receipt link
+    try:
+        from skills.whatsapp import generate_whatsapp_bill_link
+        wa_res = generate_whatsapp_bill_link(clean_bill_id)
+        if wa_res.get("status") == "success":
+            final_preview["whatsapp_url"] = wa_res["whatsapp_url"]
+    except Exception:
+        pass
 
-    finally:
-        conn.close()
+    if low_stock_alerts:
+        alert_items_str = ", ".join([f"{item['name']} ({item['current_qty']} {item['unit']} left)" for item in low_stock_alerts])
+        final_preview["low_stock_warning"] = (
+            f"⚠️ LOW STOCK INTIMATION ALERT: {len(low_stock_alerts)} item(s) are at or below reorder level: {alert_items_str}. Please reorder soon!"
+        )
+        final_preview["low_stock_alerts"] = low_stock_alerts
+    return final_preview
 
 
 def _fetch_low_stock_alerts() -> List[Dict[str, Any]]:
@@ -738,12 +788,13 @@ def generate_digital_receipt(bill_id: str) -> Dict[str, Any]:
 
     conn = get_db_connection()
     try:
+        clean_bill_id = bill_id.strip()
         cur = conn.cursor()
-        cur.execute("SELECT * FROM bills WHERE bill_id = %s", (bill_id.strip(),))
+        cur.execute("SELECT * FROM bills WHERE bill_id = %s", (clean_bill_id,))
         bill = cur.fetchone()
         if not bill:
             cur.close()
-            return {"status": "error", "message": f"Bill '{bill_id}' not found."}
+            return {"status": "error", "message": f"Bill '{clean_bill_id}' not found."}
 
         cur.execute("""
             SELECT bi.*, p.name, p.unit, p.hsn_code
@@ -751,7 +802,7 @@ def generate_digital_receipt(bill_id: str) -> Dict[str, Any]:
             JOIN products p ON bi.sku_id = p.sku_id
             WHERE bi.bill_id = %s
             ORDER BY p.name ASC
-        """, (bill_id,))
+        """, (clean_bill_id,))
         items = cur.fetchall()
 
         # Get customer name if any
@@ -831,6 +882,21 @@ def search_bills(
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
 
+    norm_from = None
+    norm_to = None
+    if date_from and str(date_from).strip():
+        try:
+            norm_from = datetime.strptime(str(date_from).strip(), "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return {"status": "error", "message": f"Invalid date_from '{date_from}'. Expected YYYY-MM-DD."}
+    if date_to and str(date_to).strip():
+        try:
+            norm_to = datetime.strptime(str(date_to).strip(), "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return {"status": "error", "message": f"Invalid date_to '{date_to}'. Expected YYYY-MM-DD."}
+    if norm_from and norm_to and norm_from > norm_to:
+        return {"status": "error", "message": f"date_from '{norm_from}' cannot be after date_to '{norm_to}'."}
+
     conn = get_db_connection()
     try:
         cur = conn.cursor()
@@ -838,7 +904,7 @@ def search_bills(
         params: List[Any] = []
 
         if query and query.strip():
-            q = f"%{query.strip()}%"
+            q = f"%{_escape_like(query.strip())}%"
             conditions.append("""(
                 b.bill_id ILIKE %s OR 
                 c.name ILIKE %s OR 
@@ -849,7 +915,7 @@ def search_bills(
 
         if customer_name and customer_name.strip():
             conditions.append("c.name ILIKE %s")
-            params.append(f"%{customer_name.strip()}%")
+            params.append(f"%{_escape_like(customer_name.strip())}%")
 
         if payment_mode and payment_mode.strip():
             conditions.append("b.payment_mode = %s")
@@ -859,13 +925,13 @@ def search_bills(
             conditions.append("b.status = %s")
             params.append(status.strip().lower())
 
-        if date_from and date_from.strip():
-            conditions.append("DATE(COALESCE(b.finalized_at, b.created_at)) >= %s::date")
-            params.append(date_from.strip())
+        if norm_from:
+            conditions.append("COALESCE(b.finalized_at, b.created_at) >= %s::date")
+            params.append(norm_from)
 
-        if date_to and date_to.strip():
-            conditions.append("DATE(COALESCE(b.finalized_at, b.created_at)) <= %s::date")
-            params.append(date_to.strip())
+        if norm_to:
+            conditions.append("COALESCE(b.finalized_at, b.created_at) < (%s::date + INTERVAL '1 day')")
+            params.append(norm_to)
 
         where_clause = " AND ".join(conditions)
 

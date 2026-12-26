@@ -28,18 +28,37 @@ def clarify_product_match(matches: List[Dict[str, Any]], query: str) -> Dict[str
 
 def get_stock(query: str) -> Dict[str, Any]:
     """Get stock information for a product by SKU ID or product name search."""
+    if not query or not isinstance(query, str) or not query.strip():
+        return {"status": "error", "message": "Product query cannot be empty."}
+    clean_query = query.strip()
     conn = get_db_connection()
     try:
         cur = conn.cursor()
         # Search by exact SKU first
-        cur.execute("SELECT * FROM products WHERE sku_id = %s", (query.strip(),))
+        cur.execute("SELECT * FROM products WHERE sku_id = %s", (clean_query,))
         product = cur.fetchone()
 
         if not product:
-            # Search by name (fuzzy case-insensitive using ILIKE)
-            cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE ORDER BY name ASC LIMIT 5", (f"%{query.strip()}%",))
+            # Search by name (fuzzy case-insensitive using escaped ILIKE)
+            escaped_q = clean_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            cur.execute("SELECT * FROM products WHERE name ILIKE %s AND is_active = TRUE ORDER BY name ASC LIMIT 5", (f"%{escaped_q}%",))
             products = cur.fetchall()
             if not products:
+                # Token-AND fallback so queries like "Tata Salt 1kg" match "Tata Iodized Salt 1kg"
+                tokens = [t for t in re.split(r"\s+", clean_query) if any(ch.isalnum() for ch in t)][:6]
+                if len(tokens) >= 2:
+                    clauses = " AND ".join(["name ILIKE %s"] * len(tokens))
+                    tok_params = tuple(
+                        f"%{t.replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')}%"
+                        for t in tokens
+                    )
+                    cur.execute(
+                        f"SELECT * FROM products WHERE {clauses} AND is_active = TRUE ORDER BY name ASC LIMIT 5",
+                        tok_params,
+                    )
+                    products = cur.fetchall()
+            if not products:
+                cur.close()
                 return {"status": "error", "message": f"No product found matching '{query}'"}
             if len(products) > 1:
                 matches = [{

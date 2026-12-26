@@ -1,9 +1,13 @@
 import os
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import sys
+import re
+import math
 import hashlib
 import asyncio
 import logging
+import threading
+from urllib.parse import urlparse, parse_qs
 from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
 
@@ -127,16 +131,38 @@ from skills.auth import (
 # User login/signup state machine: {telegram_id: {"step": "choice"|"signup_name"|"signup_pwd"|"signup_meta"|"login_name"|"login_pwd", "data": {}}}
 USER_AUTH_STATE: Dict[str, Dict[str, Any]] = {}
 
-def is_safe_generated_file(file_path: str) -> bool:
-    """Validate that the file exists and is strictly located inside the generated_docs directory to prevent path traversal."""
+def _is_safe_file_in_dirs(file_path: str, allowed_dirs: List[str]) -> bool:
     if not file_path or not isinstance(file_path, str):
         return False
     try:
-        safe_base = os.path.realpath(os.path.abspath("generated_docs"))
         target_path = os.path.realpath(os.path.abspath(file_path))
-        return os.path.commonpath([safe_base, target_path]) == safe_base and os.path.isfile(target_path)
+        if not os.path.isfile(target_path):
+            return False
+        for d in allowed_dirs:
+            safe_base = os.path.realpath(os.path.abspath(d))
+            try:
+                if os.path.commonpath([safe_base, target_path]) == safe_base:
+                    return True
+            except ValueError:
+                continue
+        return False
     except Exception:
         return False
+
+
+def is_safe_generated_file(file_path: str) -> bool:
+    """Validate that the file exists and is strictly located inside the generated_docs directory to prevent path traversal."""
+    return _is_safe_file_in_dirs(file_path, ["generated_docs"])
+
+
+def _is_safe_export_file(file_path: str) -> bool:
+    """Validate that an exported file exists inside generated_docs or data."""
+    return _is_safe_file_in_dirs(file_path, ["generated_docs", "data"])
+
+
+_DASHBOARD_CACHE: Dict[str, Any] = {"html": None, "ts": 0.0}
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE_TTL = max(0.0, float(os.getenv("DASHBOARD_CACHE_TTL_SECONDS", "5")))
 
 def get_auth_choice_keyboard():
     """Returns New Shop (Sign Up) vs Existing Shop (Log In) inline choice keyboard buttons."""
@@ -228,7 +254,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_product_count() == 0:
         empty_msg = (
             "⚠️ **Your Shop Inventory is currently empty (0 products)!**\n\n"
-            "Would you like to auto-populate the **Default Problem Statement Stock Items** (10 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Soap, Butter, Tea)?"
+            "Would you like to auto-populate the **Default Problem Statement Stock Items** (12 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Parle-G, Surf Excel, Butter, Dal, Tea)?"
         )
         await update.message.reply_text(empty_msg, parse_mode="Markdown", reply_markup=get_empty_inventory_keyboard())
 
@@ -288,11 +314,23 @@ async def invoice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
     await update.message.reply_text(f"❌ Failed to generate PDF invoice: {res.get('message', 'Unknown error')}")
 
+async def _check_owner_command(update: Update, telegram_id: str, action_name: str) -> bool:
+    """Enforce OWNER_ONLY_ACTIONS RBAC on slash commands matching protected agent tools."""
+    from skills.roles import is_action_allowed
+    allowed, reason = is_action_allowed(telegram_id, action_name)
+    if not allowed:
+        await update.message.reply_text(reason or "⛔ Access Denied.", parse_mode="Markdown")
+        return False
+    return True
+
+
 async def analysis_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /analysis command."""
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not is_user_authenticated(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "generate_analysis_deck"):
         return
 
     period = " ".join(context.args) if context.args else "Today"
@@ -344,7 +382,7 @@ async def upi_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if res.get("status") == "success" and "file_path" in res:
         qr_file = res["file_path"]
-        if os.path.exists(qr_file):
+        if is_safe_generated_file(qr_file):
             caption = (
                 f"📱 **Dynamic UPI Payment QR**\n\n"
                 f"• **Amount:** ₹{res['amount']:.2f}\n"
@@ -396,6 +434,8 @@ async def profit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "daily_profit_dashboard"):
+        return
     date_arg = context.args[0].strip() if context.args else None
     from skills.analytics import daily_profit_dashboard
     res = daily_profit_dashboard(date_arg)
@@ -445,11 +485,13 @@ async def po_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "generate_purchase_order"):
+        return
     supplier = " ".join(context.args).strip() if context.args else None
     from skills.purchase_orders import generate_purchase_order
     res = generate_purchase_order(supplier_name=supplier)
     await update.message.reply_text(res.get("message", "Could not generate PO."), parse_mode="Markdown")
-    if res.get("file_path") and os.path.exists(res["file_path"]):
+    if res.get("file_path") and is_safe_generated_file(res["file_path"]):
         with open(res["file_path"], "rb") as doc:
             await update.message.reply_document(document=doc, filename=os.path.basename(res["file_path"]), caption=f"📄 Purchase Order {res.get('po_id')}")
 
@@ -459,10 +501,12 @@ async def gstr1_json_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "export_gstr1_json"):
+        return
     from skills.gst_export import export_gstr1_json
     res = export_gstr1_json()
     await update.message.reply_text(res.get("message", "Could not export GSTR-1 JSON."), parse_mode="Markdown")
-    if res.get("file_path") and os.path.exists(res["file_path"]):
+    if res.get("file_path") and is_safe_generated_file(res["file_path"]):
         with open(res["file_path"], "rb") as doc:
             await update.message.reply_document(document=doc, filename=os.path.basename(res["file_path"]), caption="🏛️ GSTR-1 JSON (GST Offline Tool Ready)")
 
@@ -471,6 +515,8 @@ async def deadstock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "detect_dead_stock"):
         return
     days = 30
     if context.args:
@@ -488,6 +534,8 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "business_health_score"):
+        return
     from skills.analytics import business_health_score
     res = business_health_score()
     await update.message.reply_text(res.get("message", "Health score unavailable."), parse_mode="Markdown")
@@ -497,6 +545,8 @@ async def eod_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "generate_end_of_day_report"):
         return
     from skills.eod_report import generate_end_of_day_report
     res = generate_end_of_day_report()
@@ -510,8 +560,15 @@ async def shop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     from skills.shop_manager import list_shops, switch_active_shop
     if context.args:
-        target_name = " ".join(context.args).strip()
-        res = switch_active_shop(telegram_id, target_name)
+        if not await _check_owner_command(update, telegram_id, "switch_active_shop"):
+            return
+        if len(context.args) >= 2:
+            target_name = " ".join(context.args[:-1]).strip()
+            target_pwd = context.args[-1]
+        else:
+            target_name = context.args[0].strip()
+            target_pwd = None
+        res = switch_active_shop(telegram_id, target_name, password=target_pwd)
     else:
         res = list_shops()
     await update.message.reply_text(res.get("message", "No shop info."), parse_mode="Markdown")
@@ -521,6 +578,8 @@ async def suppliers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "get_pending_payables"):
         return
     from skills.supplier_ledger import list_suppliers, get_pending_payables
     supp_res = list_suppliers()
@@ -544,6 +603,8 @@ async def inflation_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "check_price_inflation"):
         return
     from skills.price_tracker import check_price_inflation
     res = check_price_inflation()
@@ -574,7 +635,7 @@ async def catalog_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = msg[:3500] + "\n\n... (More items available in exported catalog file)"
     await update.message.reply_text(msg, parse_mode="Markdown")
     html_res = export_html_catalog()
-    if html_res.get("file_path") and os.path.exists(html_res["file_path"]):
+    if html_res.get("file_path") and _is_safe_export_file(html_res["file_path"]):
         with open(html_res["file_path"], "rb") as doc:
             await update.message.reply_document(document=doc, filename="SuperMart_Catalog.html", caption="🌐 Standalone Mobile HTML Catalog with Instant Search")
 
@@ -583,6 +644,8 @@ async def abc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = str(update.effective_user.id) if update.effective_user else "default"
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
+        return
+    if not await _check_owner_command(update, telegram_id, "compute_abc_classification"):
         return
     from skills.abc_analysis import compute_abc_classification
     res = compute_abc_classification()
@@ -635,6 +698,8 @@ async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "get_dashboard_summary"):
+        return
 
     external_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBAPP_URL")
     if external_url:
@@ -651,7 +716,7 @@ async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         from skills.dashboard import export_dashboard_html
         res = export_dashboard_html()
         html_path = res.get("file_path") or res.get("html_path")
-        if html_path and os.path.exists(html_path):
+        if html_path and is_safe_generated_file(html_path):
             with open(html_path, "rb") as doc:
                 await update.message.reply_document(
                     document=doc,
@@ -669,10 +734,15 @@ async def pnl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_session(telegram_id):
         await update.message.reply_text("🔐 Authentication required. Send /start to log into your shop.", parse_mode="Markdown")
         return
+    if not await _check_owner_command(update, telegram_id, "get_pnl_summary"):
+        return
 
     period = context.args[0].strip().lower() if context.args else "this_month"
     from skills.pnl_report import get_pnl_summary, export_pnl_pdf
     summary = get_pnl_summary(period)
+    if summary.get("status") != "success":
+        await update.message.reply_text(summary.get("message", "❌ Could not generate P&L summary."), parse_mode="Markdown")
+        return
     pdf_res = export_pnl_pdf(period)
 
     status_icon = "🟢" if summary["is_profitable"] else "🔴"
@@ -691,7 +761,7 @@ async def pnl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
     pdf_path = pdf_res.get("pdf_path")
-    if pdf_path and os.path.exists(pdf_path):
+    if pdf_path and is_safe_generated_file(pdf_path):
         with open(pdf_path, "rb") as doc:
             await update.message.reply_document(document=doc, filename=os.path.basename(pdf_path), caption="📑 Profit & Loss Executive Statement")
 
@@ -892,7 +962,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, use
                     empty_msg = (
                         f"✅ **Login Successful!** Connected to **{shop_name}**.\n\n"
                         "⚠️ **Your Shop Inventory is currently empty (0 products)!**\n\n"
-                        "Would you like to auto-populate the **Default Problem Statement Stock Items** (10 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Soap, Butter, Tea)?"
+                        "Would you like to auto-populate the **Default Problem Statement Stock Items** (12 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Parle-G, Surf Excel, Butter, Dal, Tea)?"
                     )
                     await update.message.reply_text(empty_msg, parse_mode="Markdown", reply_markup=get_empty_inventory_keyboard())
                 else:
@@ -935,8 +1005,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, use
             "⚙️ *Processing your request...*",
             "🔍 *Looking up your supermarket data...*",
         ]
-        import hashlib as _hs
-        phrase_idx = int(_hs.md5(user_text.encode()).hexdigest(), 16) % len(thinking_phrases)
+        phrase_idx = sum(user_text.encode("utf-8", errors="ignore")) % len(thinking_phrases)
         thinking_msg = await update.message.reply_text(
             thinking_phrases[phrase_idx], parse_mode="Markdown"
         )
@@ -968,12 +1037,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, use
             typing_task.cancel()
 
         # Check if reply discusses a bill to attach interactive inline quick-action buttons
-        import re
         bill_match = re.search(r"BILL-[A-F0-9]{8}", reply_text, re.IGNORECASE)
         reply_markup = None
         if bill_match:
             detected_bid = bill_match.group(0).upper()
-            is_draft = "draft" in reply_text.lower() or "created" in reply_text.lower() or "added" in reply_text.lower()
+            lower_reply = reply_text.lower()
+            is_final = "finalized" in lower_reply or "paid" in lower_reply or "voided" in lower_reply
+            is_draft = (not is_final) and ("draft" in lower_reply or "added" in lower_reply)
             reply_markup = get_bill_action_keyboard(detected_bid, is_draft=is_draft)
 
         # ✅ Edit the "thinking" placeholder with the actual response
@@ -1097,11 +1167,16 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         else:
             await query.edit_message_text(f"❌ Product not found for barcode `{bc}`")
     elif query.data.startswith("bc_restock:"):
-        sku = query.data.split(":", 1)[1]
+        from skills.roles import is_action_allowed
+        allowed, reason = is_action_allowed(telegram_id, "receive_stock")
+        if not allowed:
+            await query.edit_message_text(reason or "⛔ Access Denied.", parse_mode="Markdown")
+            return
+        sku = query.data.split(":", 1)[1].strip()
         from skills.inventory import receive_stock
         res = receive_stock(sku_id=sku, qty=10)
         if res.get("status") == "success":
-            await query.edit_message_text(f"📦 **Restocked +10 units!** New stock: {res['product']['quantity']} {res['product']['unit']}", parse_mode="Markdown")
+            await query.edit_message_text(f"📦 **Restocked +10 units!** New stock: {res.get('new_quantity', res.get('product', {}).get('quantity', '?'))}", parse_mode="Markdown")
         else:
             await query.edit_message_text(f"❌ Failed to restock: {res.get('message')}")
     elif query.data.startswith("bc_view:"):
@@ -1119,10 +1194,27 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 f"• **Cost:** ₹{p['cost_price']} | **MRP:** ₹{p['mrp']}",
                 parse_mode="Markdown"
             )
+        else:
+            await query.edit_message_text(f"❌ {st.get('message', 'Product not found.')}")
     elif query.data.startswith("md_disc:"):
+        from skills.roles import is_action_allowed
+        allowed, reason = is_action_allowed(telegram_id, "apply_clearance_discount")
+        if not allowed:
+            await query.edit_message_text(reason or "⛔ Access Denied.", parse_mode="Markdown")
+            return
         parts = query.data.split(":", 2)
-        sku = parts[1]
-        disc_pct = float(parts[2])
+        if len(parts) != 3:
+            await query.edit_message_text("❌ Invalid discount action payload.")
+            return
+        sku = parts[1].strip()
+        try:
+            disc_pct = float(parts[2])
+        except ValueError:
+            await query.edit_message_text("❌ Invalid discount percentage.")
+            return
+        if not math.isfinite(disc_pct) or disc_pct < 0 or disc_pct > 90:
+            await query.edit_message_text("❌ Discount percentage must be between 0 and 90.")
+            return
         from skills.expiry import apply_clearance_discount
         res = apply_clearance_discount(sku, disc_pct)
         if res.get("status") == "success":
@@ -1130,9 +1222,17 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         else:
             await query.edit_message_text(f"❌ {res.get('message', 'Failed to apply clearance discount')}")
     elif query.data.startswith("b_pay:"):
+        from skills.roles import is_action_allowed
+        allowed, reason = is_action_allowed(telegram_id, "finalize_bill")
+        if not allowed:
+            await query.edit_message_text(reason or "⛔ Access Denied.", parse_mode="Markdown")
+            return
         parts = query.data.split(":", 2)
-        bid = parts[1]
-        pmode = parts[2]
+        if len(parts) != 3:
+            await query.edit_message_text("❌ Invalid payment action payload.")
+            return
+        bid = parts[1].strip()
+        pmode = parts[2].strip().lower()
         from skills.billing import finalize_bill
         res = finalize_bill(bill_id=bid, payment_mode=pmode)
         if res.get("status") == "success":
@@ -1147,7 +1247,12 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         else:
             await query.edit_message_text(f"⚠️ Could not finalize bill `{bid}`: {res.get('message')}")
     elif query.data.startswith("b_void:"):
-        bid = query.data.split(":", 1)[1]
+        from skills.roles import is_action_allowed
+        allowed, reason = is_action_allowed(telegram_id, "void_bill")
+        if not allowed:
+            await query.edit_message_text(reason or "⛔ Access Denied.", parse_mode="Markdown")
+            return
+        bid = query.data.split(":", 1)[1].strip()
         from skills.billing import void_bill
         res = void_bill(bill_id=bid, reason="Voided via Telegram Quick Action")
         if res.get("status") == "success":
@@ -1183,7 +1288,7 @@ async def stock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_product_count() == 0:
         empty_msg = (
             "📦 *Shop Inventory is Empty (0 products)*\n\n"
-            "Would you like to auto-populate the **Default Problem Statement Stock Items** (10 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Soap, Butter, Tea)?"
+            "Would you like to auto-populate the **Default Problem Statement Stock Items** (12 essentials: Maggi, Wheat Atta, Sugar, Oil, Milk, Rice, Salt, Parle-G, Surf Excel, Butter, Dal, Tea)?"
         )
         await update.message.reply_text(empty_msg, parse_mode="Markdown", reply_markup=get_empty_inventory_keyboard())
         return
@@ -1399,10 +1504,13 @@ async def post_init(application):
     logger.info("Successfully pushed comprehensive bot commands menu to Telegram API.")
 
 def start_health_check_server():
-    """Starts a hardened HTTP server in a background thread to satisfy Render Web Service port checks."""
-    import threading
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+    """Starts a hardened multi-threaded HTTP server in a background thread for Render checks & Mini App dashboard."""
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
     from skills.security import get_security_headers, check_http_rate_limit
+
+    class _FastHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
 
     class HealthCheckHandler(BaseHTTPRequestHandler):
         server_version = "SuperMartOps/2026"
@@ -1414,15 +1522,34 @@ def start_health_check_server():
             headers = get_security_headers()
             if is_html:
                 headers = dict(headers)
-                headers["Content-Security-Policy"] = "default-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
+                headers["Content-Security-Policy"] = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
+                headers["Cache-Control"] = "no-store"
                 headers.pop("X-Frame-Options", None)
             for header, value in headers.items():
-                self.send_header(header, value)
+                if value:
+                    self.send_header(header, value)
             self.end_headers()
 
         def do_OPTIONS(self):
-            """Handle CORS pre-flight checks cleanly."""
+            """Handle CORS pre-flight checks cleanly with rate limiting."""
+            client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            if not check_http_rate_limit(client_ip):
+                self._send_headers(429)
+                return
             self._send_headers(204)
+
+        def _is_dashboard_authorized(self) -> bool:
+            if os.getenv("DASHBOARD_REQUIRE_AUTH", "true").strip().lower() in ("false", "0", "no"):
+                return True
+            from skills.pwa_server import _get_authenticated_session, verify_telegram_init_data
+            if _get_authenticated_session(self):
+                return True
+            init_data = (self.headers.get("X-Telegram-Init-Data") or "").strip()
+            if init_data:
+                ok, _, _ = verify_telegram_init_data(init_data)
+                if ok:
+                    return True
+            return False
 
         def do_HEAD(self):
             """Handle HEAD requests."""
@@ -1430,19 +1557,36 @@ def start_health_check_server():
             if not check_http_rate_limit(client_ip):
                 self._send_headers(429)
                 return
-            if self.path in ("/", "/health", "/healthz", "/metrics", "/dashboard", "/miniapp"):
-                self._send_headers(200)
+            route = urlparse(self.path).path
+            from skills.pwa_server import handle_pwa_get
+            if handle_pwa_get(self, route, {}, is_head=True):
+                return
+            if route in ("/dashboard", "/miniapp"):
+                if not self._is_dashboard_authorized():
+                    self._send_headers(401, "text/plain; charset=utf-8")
+                    return
+                self._send_headers(200, "text/html; charset=utf-8", is_html=True)
+            elif route in ("/", "/health", "/healthz", "/metrics"):
+                self._send_headers(200, "application/json")
             else:
                 self._send_headers(404)
 
         def do_GET(self):
+            parsed = urlparse(self.path)
+            route = parsed.path
+            qs = parse_qs(parsed.query)
+
+            from skills.pwa_server import handle_pwa_get
+            if handle_pwa_get(self, route, qs, is_head=False):
+                return
+
             client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
             if not check_http_rate_limit(client_ip):
                 self._send_headers(429)
                 self.wfile.write(b"429 Too Many Requests - Rate limit exceeded\n")
                 return
 
-            if self.path in ("/", "/health", "/healthz", "/metrics"):
+            if route in ("/", "/health", "/healthz", "/metrics"):
                 import json
                 from agent.harness import TOOLS_SCHEMA
                 metrics = {
@@ -1457,23 +1601,47 @@ def start_health_check_server():
                 }
                 self._send_headers(200, "application/json")
                 self.wfile.write(json.dumps(metrics, indent=2).encode("utf-8"))
-            elif self.path in ("/dashboard", "/miniapp"):
-                from skills.dashboard import export_dashboard_html
-                dash = export_dashboard_html()
-                html_path = dash.get("file_path") or dash.get("html_path")
-                if html_path and os.path.exists(html_path):
-                    with open(html_path, "rb") as f:
-                        html_bytes = f.read()
+            elif route in ("/dashboard", "/miniapp"):
+                if not self._is_dashboard_authorized():
+                    self._send_headers(401, "text/html; charset=utf-8", is_html=True)
+                    self.wfile.write(
+                        b"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Sign In Required</title></head>"
+                        b"<body><h2>Authentication Required</h2><p>Please sign in via <a href='/app'>/app</a> "
+                        b"or pass a verified Telegram Mini App session.</p></body></html>"
+                    )
+                    return
+                try:
+                    force_refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    now_mono = time.monotonic()
+                    html_str = None
+                    with _DASHBOARD_CACHE_LOCK:
+                        if (
+                            not force_refresh
+                            and _DASHBOARD_CACHE["html"] is not None
+                            and (now_mono - _DASHBOARD_CACHE["ts"]) < _DASHBOARD_CACHE_TTL
+                        ):
+                            html_str = _DASHBOARD_CACHE["html"]
+                    if html_str is None:
+                        from skills.dashboard import render_dashboard_html
+                        html_str = render_dashboard_html()
+                        with _DASHBOARD_CACHE_LOCK:
+                            _DASHBOARD_CACHE["html"] = html_str
+                            _DASHBOARD_CACHE["ts"] = time.monotonic()
                     self._send_headers(200, "text/html; charset=utf-8", is_html=True)
-                    self.wfile.write(html_bytes)
-                else:
-                    self._send_headers(500, "text/plain")
+                    self.wfile.write(html_str.encode("utf-8"))
+                except Exception as exc:
+                    logger.error("Dashboard render error: %s", exc, exc_info=True)
+                    self._send_headers(500, "text/plain; charset=utf-8")
                     self.wfile.write(b"Dashboard HTML could not be rendered.\n")
             else:
                 self._send_headers(404)
                 self.wfile.write(b"404 Not Found\n")
 
         def do_POST(self):
+            route = urlparse(self.path).path
+            from skills.pwa_server import handle_pwa_post
+            if handle_pwa_post(self, route):
+                return
             self._send_headers(405)
             self.wfile.write(b"405 Method Not Allowed\n")
 
@@ -1488,7 +1656,7 @@ def start_health_check_server():
 
     port = int(os.getenv("PORT", "8080"))
     try:
-        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+        server = _FastHTTPServer(("0.0.0.0", port), HealthCheckHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         print(f"🌐 Health check HTTP server listening on port {port}")
@@ -1843,9 +2011,8 @@ def main():
                 drop_pending_updates=False
             )
         else:
-            # Start health check server & self-pinger for polling mode
+            # Start health check server for polling mode (keep-alive pinger already started above)
             start_health_check_server()
-            start_keep_alive_pinger()
             app.run_polling(drop_pending_updates=True)
     except Exception as e:
         if "Conflict" in str(e) or "terminated by other" in str(e):

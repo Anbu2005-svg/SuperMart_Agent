@@ -21,6 +21,21 @@ def get_gst_itc_summary(
     Generate complete GST Input Tax Credit (ITC) and Net Liability report.
     Compares outward taxable supplies (sales bills) vs inward supplies (supplier invoices).
     """
+    norm_from = None
+    norm_to = None
+    if date_from:
+        try:
+            norm_from = datetime.strptime(str(date_from).strip(), "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return {"status": "error", "message": f"Invalid date_from '{date_from}'. Expected YYYY-MM-DD."}
+    if date_to:
+        try:
+            norm_to = datetime.strptime(str(date_to).strip(), "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return {"status": "error", "message": f"Invalid date_to '{date_to}'. Expected YYYY-MM-DD."}
+    if norm_from and norm_to and norm_from > norm_to:
+        return {"status": "error", "message": f"date_from '{norm_from}' cannot be after date_to '{norm_to}'."}
+
     conn = get_db_connection()
     try:
         cur = conn.cursor()
@@ -28,12 +43,12 @@ def get_gst_itc_summary(
         # ── 1. OUTWARD SUPPLIES (Retail Sales Bills) ──
         bill_conditions = ["status = 'finalized'"]
         bill_params: List[Any] = []
-        if date_from:
-            bill_conditions.append("DATE(finalized_at) >= %s::date")
-            bill_params.append(date_from)
-        if date_to:
-            bill_conditions.append("DATE(finalized_at) <= %s::date")
-            bill_params.append(date_to)
+        if norm_from:
+            bill_conditions.append("finalized_at >= %s::date")
+            bill_params.append(norm_from)
+        if norm_to:
+            bill_conditions.append("finalized_at < (%s::date + INTERVAL '1 day')")
+            bill_params.append(norm_to)
 
         where_bills = " AND ".join(bill_conditions)
         cur.execute(f"""
@@ -85,12 +100,12 @@ def get_gst_itc_summary(
         # ── 2. INWARD SUPPLIES (Supplier Purchase Bills / Invoices) ──
         supp_conditions = ["1=1"]
         supp_params: List[Any] = []
-        if date_from:
-            supp_conditions.append("DATE(created_at) >= %s::date")
-            supp_params.append(date_from)
-        if date_to:
-            supp_conditions.append("DATE(created_at) <= %s::date")
-            supp_params.append(date_to)
+        if norm_from:
+            supp_conditions.append("created_at >= %s::date")
+            supp_params.append(norm_from)
+        if norm_to:
+            supp_conditions.append("created_at < (%s::date + INTERVAL '1 day')")
+            supp_params.append(norm_to)
 
         where_supp = " AND ".join(supp_conditions)
         cur.execute(f"""
@@ -135,7 +150,7 @@ def get_gst_itc_summary(
             tax_position = "⚪ GST Neutral (₹0.00)"
             action_advice = "Input GST exactly equals Output GST."
 
-        period_label = f"{date_from or 'All time'} to {date_to or 'Present'}"
+        period_label = f"{norm_from or 'All time'} to {norm_to or 'Present'}"
 
         return {
             "status": "success",

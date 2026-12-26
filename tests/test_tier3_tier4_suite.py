@@ -168,8 +168,9 @@ def test_feature_13_cross_sell():
     assert "top_pairs" in baskets
 
 
-def test_feature_15_digital_catalog(tmp_path):
+def test_feature_15_digital_catalog(tmp_path, monkeypatch):
     """Verify categorized digital catalog generation and HTML exporter."""
+    monkeypatch.setenv("ALLOW_TEMP_WORKSPACE_PATHS", "true")
     cat_res = digital_catalog.generate_digital_catalog(in_stock_only=False)
     assert cat_res["status"] == "success"
     assert cat_res["total_items"] > 0

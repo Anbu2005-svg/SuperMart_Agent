@@ -29,7 +29,8 @@ def _db_available() -> bool:
         return False
     try:
         import psycopg2
-        conn = psycopg2.connect(url, connect_timeout=5)
+        from db.models import _pg_ssl_kwargs
+        conn = psycopg2.connect(url, connect_timeout=5, **_pg_ssl_kwargs(url))
         conn.close()
         return True
     except Exception:

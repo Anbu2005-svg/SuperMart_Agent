@@ -8,10 +8,11 @@ Enables owners to operate multiple supermarkets or branch locations from a singl
   - Register new branches
 """
 
+import os
 from typing import Dict, Any, List, Optional
 from db.models import get_db_connection, immediate_transaction
 from skills.auth import _hash_password, _verify_password
-from skills.security import sanitize_input
+from skills.security import sanitize_input, validate_password_strength
 
 
 def list_shops() -> Dict[str, Any]:
@@ -99,13 +100,15 @@ def get_active_shop(telegram_id: str) -> Dict[str, Any]:
         conn.close()
 
 
-def switch_active_shop(telegram_id: str, target_shop_name: str) -> Dict[str, Any]:
+def switch_active_shop(telegram_id: str, target_shop_name: str, password: Optional[str] = None) -> Dict[str, Any]:
     """
     Switch user's current session to a different shop / branch.
+    Requires target shop password verification by default (SHOP_SWITCH_REQUIRE_PASSWORD=true).
     """
     if not telegram_id or not target_shop_name:
         return {"status": "error", "message": "Both telegram_id and target_shop_name are required."}
 
+    require_pwd = os.getenv("SHOP_SWITCH_REQUIRE_PASSWORD", "true").strip().lower() not in ("false", "0", "no")
     clean_name = sanitize_input(target_shop_name.strip(), max_length=100)
     conn = get_db_connection()
     try:
@@ -113,7 +116,24 @@ def switch_active_shop(telegram_id: str, target_shop_name: str) -> Dict[str, Any
         cur.execute("SELECT * FROM shops WHERE LOWER(shop_name) = %s", (clean_name.lower(),))
         shop = cur.fetchone()
         if not shop:
+            cur.close()
             return {"status": "error", "message": f"Shop '{clean_name}' not found. Use list_shops to see available branches."}
+
+        if require_pwd:
+            clean_pwd = sanitize_input(password, max_length=128) if password else ""
+            if not clean_pwd:
+                cur.close()
+                return {"status": "unauthorized", "message": f"🔐 Password required to switch to branch '{shop['shop_name']}'. Use `/shop {shop['shop_name']} <password>`."}
+            is_valid, needs_upgrade = _verify_password(clean_pwd, shop["password_hash"])
+            if not is_valid:
+                cur.close()
+                return {"status": "unauthorized", "message": "Invalid password for target branch shop."}
+            if needs_upgrade:
+                new_hash = _hash_password(clean_pwd)
+                with immediate_transaction(conn):
+                    cur_up = conn.cursor()
+                    cur_up.execute("UPDATE shops SET password_hash = %s WHERE shop_id = %s", (new_hash, shop["shop_id"]))
+                    cur_up.close()
 
         with immediate_transaction(conn):
             cur.execute("""
@@ -148,10 +168,11 @@ def create_branch_shop(
     clean_name = sanitize_input(shop_name.strip(), max_length=100)
     if not clean_name:
         return {"status": "error", "message": "Shop name cannot be empty."}
-    if not password or len(password.strip()) < 4:
-        return {"status": "error", "message": "Password must be at least 4 characters long."}
+    pwd_ok, pwd_msg = validate_password_strength(password or "")
+    if not pwd_ok:
+        return {"status": "error", "message": pwd_msg}
 
-    password_hash = _hash_password(password.strip())
+    password_hash = _hash_password(sanitize_input(password, max_length=128))
 
     conn = get_db_connection()
     try:

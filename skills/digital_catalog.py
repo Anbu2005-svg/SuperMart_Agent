@@ -9,7 +9,10 @@ Empowers neighborhood customers to browse store products directly:
 """
 
 import os
+import re
 import html
+import tempfile
+import urllib.parse
 from typing import Dict, Any, List, Optional
 from db.models import get_db_connection
 from skills.whatsapp import DEFAULT_SHOP_NAME
@@ -31,7 +34,7 @@ def generate_digital_catalog(
         query = """
             SELECT sku_id, name, barcode, category, mrp, quantity, unit
             FROM products
-            WHERE 1=1
+            WHERE is_active = TRUE
         """
         params = []
 
@@ -39,12 +42,14 @@ def generate_digital_catalog(
             query += " AND quantity > 0"
 
         if category and category.strip():
+            esc_cat = category.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             query += " AND category ILIKE %s"
-            params.append(f"%{category.strip()}%")
+            params.append(f"%{esc_cat}%")
 
         if search_query and search_query.strip():
+            esc_q = search_query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             query += " AND (name ILIKE %s OR category ILIKE %s)"
-            q = f"%{search_query.strip()}%"
+            q = f"%{esc_q}%"
             params.extend([q, q])
 
         query += " ORDER BY category ASC, name ASC;"
@@ -134,11 +139,11 @@ def export_html_catalog(
         .header {{
             text-align: center;
             padding: 24px 12px;
-            background: linear-gradient(135deg, #10b981, #047857);
+            background: linear-gradient(135deg, #047857, #065f46);
             color: white;
             border-radius: 16px;
             margin-bottom: 20px;
-            box-shadow: 0 4px 14px rgba(16, 185, 129, 0.25);
+            box-shadow: 0 4px 14px rgba(4, 120, 87, 0.25);
         }}
         .header h1 {{ margin: 0 0 8px 0; font-size: 24px; }}
         .header p {{ margin: 0; opacity: 0.9; font-size: 14px; }}
@@ -198,7 +203,7 @@ def export_html_catalog(
         .wa-btn {{
             display: block;
             text-align: center;
-            background: #25d366;
+            background: #15803d;
             color: white;
             text-decoration: none;
             padding: 8px;
@@ -207,6 +212,7 @@ def export_html_catalog(
             font-weight: 600;
             font-size: 13px;
         }}
+        .wa-btn:hover {{ background: #166534; }}
     </style>
 </head>
 <body>
@@ -215,29 +221,45 @@ def export_html_catalog(
         <p>Live Digital Store Catalog • Order via WhatsApp or Phone</p>
     </div>
 
-    <input type="text" id="searchInput" class="search-box" placeholder="🔍 Search product or category..." onkeyup="filterItems()">
+    <input type="text" id="searchInput" class="search-box" placeholder="Search product or category..." oninput="filterItems()" aria-label="Search products or categories">
+
+    <div id="categoryChips" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:780px;margin:0 auto 20px auto;">
+        <button type="button" class="cat-chip active" data-cat="all" style="border:1px solid #047857;background:#047857;color:#fff;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;">All</button>
+"""
+
+    for cat_name in grouped.keys():
+        cat_esc = html.escape(cat_name)
+        cat_low_esc = html.escape(cat_name.lower())
+        html_content += f'        <button type="button" class="cat-chip" data-cat="{cat_low_esc}" style="border:1px solid #cbd5e1;background:#fff;color:#0f172a;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;">{cat_esc}</button>\n'
+
+    html_content += """    </div>
 
     <div id="catalogContainer">
 """
 
+    safe_phone = re.sub(r"\D", "", str(phone_number or ""))
     for cat_name, items in grouped.items():
+        cat_low_esc = html.escape(cat_name.lower())
         html_content += f"""
-        <div class="category-section" data-category="{html.escape(cat_name.lower())}">
+        <div class="category-section" data-category="{cat_low_esc}">
             <div class="category-title">📂 {html.escape(cat_name)}</div>
             <div class="grid">
         """
         for it in items:
             badge_cls = "badge-instock" if it["in_stock"] else "badge-outstock"
             badge_txt = "In Stock" if it["in_stock"] else "Out of Stock"
-            wa_order_link = f"https://wa.me/{phone_number}?text=Hello%2C+I+want+to+order+{html.escape(it['name'])}+priced+Rs.{it['price']:.2f}"
+            order_msg = f"Hello, I want to order {it['name']} priced Rs.{it['price']:.2f}"
+            encoded_msg = urllib.parse.quote(order_msg, safe="")
+            wa_base = f"https://wa.me/{safe_phone}" if safe_phone else "https://wa.me/"
+            wa_order_link = html.escape(f"{wa_base}?text={encoded_msg}", quote=True)
             html_content += f"""
-                <div class="item-card" data-name="{html.escape(it['name'].lower())}">
+                <div class="item-card" data-name="{html.escape(it['name'].lower())}" data-category="{cat_low_esc}">
                     <div>
                         <div class="item-name">{html.escape(it['name'])}</div>
                         <div class="item-price">₹{it['price']:.2f} <span class="item-unit">/ {html.escape(it['unit'])}</span></div>
                         <span class="badge {badge_cls}">{badge_txt}</span>
                     </div>
-                    <a href="{wa_order_link}" target="_blank" class="wa-btn">💬 Order on WhatsApp</a>
+                    <a href="{wa_order_link}" target="_blank" rel="noopener noreferrer" class="wa-btn">💬 Order on WhatsApp</a>
                 </div>
             """
         html_content += """
@@ -247,24 +269,41 @@ def export_html_catalog(
 
     html_content += """
     </div>
+    <p id="emptyState" style="display:none;text-align:center;color:#64748b;padding:24px;font-size:14px;">No matching products found.</p>
 
     <script>
+        let selectedCategory = 'all';
+        document.querySelectorAll('.cat-chip').forEach(btn => {
+            btn.addEventListener('click', () => {
+                selectedCategory = btn.getAttribute('data-cat') || 'all';
+                document.querySelectorAll('.cat-chip').forEach(b => {
+                    const active = b === btn;
+                    b.style.background = active ? '#047857' : '#fff';
+                    b.style.color = active ? '#fff' : '#0f172a';
+                    b.style.borderColor = active ? '#047857' : '#cbd5e1';
+                });
+                filterItems();
+            });
+        });
+
         function filterItems() {
-            const query = document.getElementById('searchInput').value.toLowerCase();
+            const query = (document.getElementById('searchInput').value || '').trim().toLowerCase();
             const cards = document.querySelectorAll('.item-card');
+            let totalVisible = 0;
             cards.forEach(card => {
-                const name = card.getAttribute('data-name');
-                if (name.includes(query)) {
-                    card.style.display = 'flex';
-                } else {
-                    card.style.display = 'none';
-                }
+                const name = card.getAttribute('data-name') || '';
+                const cat = card.getAttribute('data-category') || '';
+                const matchesCat = selectedCategory === 'all' || cat === selectedCategory;
+                const matchesQuery = !query || name.includes(query) || cat.includes(query);
+                const show = matchesCat && matchesQuery;
+                card.style.display = show ? 'flex' : 'none';
+                if (show) totalVisible += 1;
             });
-            const sections = document.querySelectorAll('.category-section');
-            sections.forEach(sec => {
-                const visibleCards = sec.querySelectorAll('.item-card[style*="display: flex"]');
-                sec.style.display = (query === "" || visibleCards.length > 0) ? "block" : "none";
+            document.querySelectorAll('.category-section').forEach(sec => {
+                const hasVisible = Array.from(sec.querySelectorAll('.item-card')).some(c => c.style.display !== 'none');
+                sec.style.display = hasVisible ? 'block' : 'none';
             });
+            document.getElementById('emptyState').style.display = totalVisible === 0 ? 'block' : 'none';
         }
     </script>
 </body>
@@ -278,8 +317,20 @@ def export_html_catalog(
     if not ok:
         return {"status": "error", "message": f"Unauthorized HTML catalog export path: {err_msg}"}
 
-    with open(target_path, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    out_dir = os.path.dirname(target_path)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cat_", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
     return {
         "status": "success",

@@ -3,9 +3,13 @@ import json
 import re
 import time
 import logging
+import threading
+from collections import OrderedDict
 from typing import Dict, Any, List, Optional, Tuple
 from db.models import get_db_connection, immediate_transaction
-from skills.preferences import get_all_preferences
+from skills.auth import get_user_session
+from skills.preferences import get_all_preferences, set_preference
+from skills.roles import is_action_allowed
 from agent.harness import get_llm_client, failover_to_next_key, reset_key_rotation, SYSTEM_PROMPT, TOOLS_SCHEMA, TOOL_DISPATCH, MODEL_NAME
 
 logger = logging.getLogger(__name__)
@@ -13,11 +17,15 @@ logger = logging.getLogger(__name__)
 # OpenAI-compatible APIs cap tools at 128; Groq free tier enforces ~7,000 ITPM,
 # so routing the top 14 relevant tools per turn keeps prompt + tools ~3,000 tokens.
 MAX_TOOLS_PER_REQUEST = min(128, max(1, int(os.getenv("MAX_TOOLS_PER_REQUEST", "14"))))
+MAX_CONVERSATION_CHATS = max(20, int(os.getenv("MAX_CONVERSATION_CHATS", "500")))
+
+_WORD_RE = re.compile(r"[a-z0-9_&]+")
+_NAME_TOK_RE = re.compile(r"[a-z0-9]+")
 
 _DEFAULT_FALLBACK_TOOLS = [
     "get_stock", "list_all_products", "list_low_stock", "quick_create_bill",
     "start_bill", "add_item_to_bill", "finalize_bill", "get_khata_balance",
-    "list_all_khata", "get_daily_summary", "receive_stock", "search_products",
+    "list_all_khata", "daily_summary", "receive_stock", "search_products",
     "clarify_product_match", "set_preference"
 ]
 
@@ -25,22 +33,53 @@ _DOMAIN_KEYWORD_BOOSTS = [
     ({"stock", "inventory", "qty", "quantity", "catalog", "product", "atta", "sugar", "salt", "maggi", "milk", "rice", "oil", "item", "price", "mrp"},
      {"get_stock", "list_all_products", "search_products", "list_low_stock", "receive_stock", "add_product", "clarify_product_match", "expiring_stock"}),
     ({"bill", "invoice", "buy", "sell", "order", "upi", "cash", "card", "void", "cancel", "receipt", "pannunga", "podunga", "banao", "qr"},
-     {"quick_create_bill", "start_bill", "add_item_to_bill", "remove_item_from_bill", "preview_bill", "finalize_bill", "void_bill", "search_bills", "get_bill_details", "generate_invoice_pdf", "generate_upi_qr", "generate_whatsapp_bill_link", "generate_einvoice_qr", "set_preference"}),
+     {"quick_create_bill", "start_bill", "add_item_to_bill", "remove_item_from_bill", "preview_bill", "finalize_bill", "void_bill", "search_bills", "get_bill_details", "generate_invoice_pdf", "generate_upi_qr_for_bill", "generate_upi_qr_code", "generate_whatsapp_bill_link", "generate_einvoice_qr", "set_preference"}),
     ({"khata", "credit", "due", "balance", "owe", "remind", "reminder", "payment", "pay", "repay", "installment", "emi", "aging", "overdue"},
-     {"get_khata_balance", "add_khata_credit", "record_khata_payment", "list_all_khata", "draft_payment_reminder", "get_khata_aging_summary", "send_khata_payment_receipt", "generate_whatsapp_khata_reminder_link", "set_credit_limit"}),
+     {"get_khata_balance", "charge_khata", "record_payment", "list_all_khata", "khata_reminders", "get_khata_aging_summary", "send_khata_payment_receipt", "generate_whatsapp_khata_reminder_link", "set_credit_limit"}),
     ({"profit", "loss", "pnl", "p&l", "margin", "cost", "revenue", "sales", "summary", "report", "analytics", "dashboard", "health", "eod", "trend", "rfm", "customer", "champion", "seasonal", "festival", "anomaly"},
-     {"get_pnl_summary", "export_pnl_pdf", "check_catalog_profit_margins", "validate_item_margin", "daily_profit_dashboard", "get_daily_summary", "get_dashboard_summary", "export_dashboard_html", "get_customer_rfm_analysis", "business_health_score", "generate_end_of_day_report"}),
+     {"get_pnl_summary", "export_pnl_pdf", "check_catalog_profit_margins", "validate_item_margin", "daily_profit_dashboard", "daily_summary", "get_dashboard_summary", "export_dashboard_html", "get_customer_rfm_analysis", "business_health_score", "generate_end_of_day_report"}),
     ({"wastage", "waste", "damage", "damaged", "expired", "expiry", "expire", "stolen", "shrinkage", "spill", "spillage", "spoil"},
      {"record_stock_wastage", "get_wastage_summary", "list_wastage_records", "expiring_stock"}),
     ({"checklist", "opening", "closing", "shift", "drawer", "petty", "expense", "cashbox"},
      {"get_daily_checklist", "update_checklist_task", "open_cash_drawer", "close_cash_drawer", "record_petty_cash", "get_cash_drawer_status"}),
     ({"barcode", "label", "labels", "sticker", "stickers", "print", "scan"},
-     {"generate_barcode_labels_pdf", "lookup_barcode", "scan_barcode_image", "generate_einvoice_qr"}),
+     {"generate_barcode_labels_pdf", "lookup_product_by_barcode", "assign_barcode_to_product", "generate_einvoice_qr"}),
     ({"bulk", "inflation", "gst", "tax", "itc", "gstr1", "hsn", "slab"},
-     {"bulk_update_prices", "track_cost_inflation", "get_gst_itc_summary", "update_gst_slab", "export_gstr1_json"}),
+     {"bulk_update_prices", "check_price_inflation", "get_gst_itc_summary", "update_gst_slab", "export_gstr1_json"}),
     ({"staff", "cashier", "role", "activity", "audit", "supplier", "vendor", "po", "reorder", "alert", "language", "tamil", "hindi"},
      {"log_staff_action", "get_staff_activity_summary", "get_audit_trail", "list_suppliers", "get_pending_payables", "check_low_stock_reorder_alerts", "create_scheduled_alert", "set_bot_language"}),
 ]
+
+_FALLBACK_RANK = {name: (len(_DEFAULT_FALLBACK_TOOLS) - i) for i, name in enumerate(_DEFAULT_FALLBACK_TOOLS)}
+_SUMMARY_PREFIX = "[CONVERSATION CONTEXT SUMMARY OF EARLIER TURNS]:"
+_TOOL_INDEX_LOCK = threading.Lock()
+_TOOL_INDEX_REF: Optional[List[Dict[str, Any]]] = None
+_TOOL_INDEX_LEN: int = -1
+_TOOL_INDEX_DATA: Optional[List[Tuple[int, str, frozenset, frozenset, Dict[str, Any]]]] = None
+
+
+def _get_tool_index(all_tools: List[Dict[str, Any]]):
+    """Precompute tokenized tool metadata and compact OpenAI schemas safely (no recycled id() keys)."""
+    global _TOOL_INDEX_REF, _TOOL_INDEX_LEN, _TOOL_INDEX_DATA
+    with _TOOL_INDEX_LOCK:
+        if all_tools is _TOOL_INDEX_REF and len(all_tools) == _TOOL_INDEX_LEN and _TOOL_INDEX_DATA is not None:
+            return _TOOL_INDEX_DATA
+
+    indexed = []
+    for idx, tool in enumerate(all_tools):
+        fn = tool.get("function", {})
+        name = fn.get("name", "")
+        desc = fn.get("description", "").lower()
+        name_tokens = frozenset(_NAME_TOK_RE.findall(name.replace("_", " ")))
+        desc_tokens = frozenset(_NAME_TOK_RE.findall(desc))
+        compact = _compact_tool_schema(tool)
+        indexed.append((idx, name, name_tokens, desc_tokens, compact))
+
+    with _TOOL_INDEX_LOCK:
+        _TOOL_INDEX_REF = all_tools
+        _TOOL_INDEX_LEN = len(all_tools)
+        _TOOL_INDEX_DATA = indexed
+    return indexed
 
 
 def _compact_tool_schema(tool: Dict[str, Any]) -> Dict[str, Any]:
@@ -81,52 +120,56 @@ def _select_tools_for_turn(messages: List[Dict[str, Any]], all_tools: List[Dict[
     text_parts = []
     called_names = set()
     for m in messages[-6:]:
-        if m.get("role") == "user" and isinstance(m.get("content"), str):
-            text_parts.append(m["content"].lower())
+        content = m.get("content")
+        if m.get("role") == "user" and isinstance(content, str) and not content.startswith(_SUMMARY_PREFIX):
+            text_parts.append(content.lower())
         for tc in m.get("tool_calls") or []:
             fn = (tc.get("function") or {}).get("name")
             if fn:
                 called_names.add(fn)
 
     query_text = " ".join(text_parts)
-    query_tokens = set(re.findall(r"[a-z0-9_&]+", query_text))
+    query_tokens = frozenset(_WORD_RE.findall(query_text))
 
     boosted_names = set(called_names)
     for kw_set, target_tools in _DOMAIN_KEYWORD_BOOSTS:
         if query_tokens & kw_set:
             boosted_names.update(target_tools)
 
-    fallback_rank = {name: (len(_DEFAULT_FALLBACK_TOOLS) - i) for i, name in enumerate(_DEFAULT_FALLBACK_TOOLS)}
-
+    indexed = _get_tool_index(all_tools)
     scored = []
-    for idx, tool in enumerate(all_tools):
-        fn = tool.get("function", {})
-        name = fn.get("name", "")
-        desc = fn.get("description", "").lower()
-        name_tokens = set(re.findall(r"[a-z0-9]+", name.replace("_", " ")))
-        desc_tokens = set(re.findall(r"[a-z0-9]+", desc))
-
+    for idx, name, name_tokens, desc_tokens, compact in indexed:
         score = len(query_tokens & name_tokens) * 30 + len(query_tokens & desc_tokens) * 8
         if name in called_names:
             score += 1000
         if name in boosted_names:
             score += 120
-        score += fallback_rank.get(name, 0)
-        scored.append((score, -idx, tool))
+        score += _FALLBACK_RANK.get(name, 0)
+        scored.append((score, -idx, compact))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [_compact_tool_schema(item[2]) for item in scored[:max_tools]]
+    return [item[2] for item in scored[:max_tools]]
 
-# Global in-memory conversation state keyed by chat_id
-CONVERSATION_HISTORY: Dict[int, List[Dict[str, Any]]] = {}
+# Bounded thread-safe LRU in-memory conversation state keyed by chat_id (prevents Render 512 MB leaks)
+CONVERSATION_HISTORY: "OrderedDict[int, List[Dict[str, Any]]]" = OrderedDict()
+_CHAT_LOCKS: Dict[int, threading.Lock] = {}
+_HISTORY_LOCK = threading.Lock()
 
-# Cached idempotency results for this process: {update_id: (reply_text, files)}
-_IDEMPOTENCY_CACHE: Dict[str, Tuple[str, List[str]]] = {}
+
+def _get_chat_lock(chat_id: int) -> threading.Lock:
+    with _HISTORY_LOCK:
+        lock = _CHAT_LOCKS.get(chat_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CHAT_LOCKS[chat_id] = lock
+        return lock
 
 
 def clear_conversation(chat_id: int):
     """Clear in-memory chat session history (used by /new command). Preferences persist in DB!"""
-    CONVERSATION_HISTORY[chat_id] = []
+    with _HISTORY_LOCK:
+        CONVERSATION_HISTORY.pop(chat_id, None)
+        _CHAT_LOCKS.pop(chat_id, None)
 
 
 def _check_and_claim_update(update_id: str) -> Optional[Tuple[str, List[str]]]:
@@ -157,9 +200,8 @@ def _check_and_claim_update(update_id: str) -> Optional[Tuple[str, List[str]]]:
                 cur.execute("SELECT reply_text, file_paths FROM idempotency_log WHERE update_id = %s", (str(update_id),))
                 row = cur.fetchone()
                 if row and row.get("reply_text"):
-                    import json as _json
                     try:
-                        files = _json.loads(row["file_paths"]) if row.get("file_paths") else []
+                        files = json.loads(row["file_paths"]) if row.get("file_paths") else []
                     except (ValueError, TypeError):
                         files = []
                     return (row["reply_text"], files)
@@ -257,7 +299,6 @@ def run_agent_turn(
             return cached
 
     # ── 2. Fetch persistent standing preferences & shop session info ──
-    from skills.auth import get_user_session
     session = get_user_session(owner_id)
     shop_info = ""
     if session:
@@ -273,11 +314,29 @@ def run_agent_turn(
 
     dynamic_system_prompt = f"{SYSTEM_PROMPT}\n\n{shop_info}\nSTANDING OWNER PREFERENCES (Persisted in DB across chats):\n{pref_str}\n"
 
-    # ── 3. Initialize or fetch conversation history ──
-    if chat_id not in CONVERSATION_HISTORY:
-        CONVERSATION_HISTORY[chat_id] = []
+    # ── 3. Serialize concurrent turns per chat_id while keeping distinct chats parallel ──
+    chat_lock = _get_chat_lock(chat_id)
+    with chat_lock:
+        return _run_agent_turn_locked(user_message, chat_id, owner_id, update_id, dynamic_system_prompt)
 
-    messages = CONVERSATION_HISTORY[chat_id]
+
+def _run_agent_turn_locked(
+    user_message: str,
+    chat_id: int,
+    owner_id: str,
+    update_id: Optional[str],
+    dynamic_system_prompt: str,
+) -> Tuple[str, List[str]]:
+    with _HISTORY_LOCK:
+        if chat_id in CONVERSATION_HISTORY:
+            CONVERSATION_HISTORY.move_to_end(chat_id)
+        else:
+            CONVERSATION_HISTORY[chat_id] = []
+            while len(CONVERSATION_HISTORY) > MAX_CONVERSATION_CHATS:
+                evicted_cid, _ = CONVERSATION_HISTORY.popitem(last=False)
+                _CHAT_LOCKS.pop(evicted_cid, None)
+
+        messages = CONVERSATION_HISTORY[chat_id]
 
     # Prepend dynamic system message if not present
     if not messages or messages[0].get("role") != "system":
@@ -288,32 +347,47 @@ def run_agent_turn(
     # Append user input
     messages.append({"role": "user", "content": user_message})
 
-    # ⚡ Smart Context Compression: Summarize older chat turns into a single context memory message
+    # ⚡ Smart Context Compression: Summarize older chat turns without splitting tool-call pairs
     if len(messages) > 11:
-        # System prompt is index 0
         system_msg = messages[0]
-        # Older turns to summarize: from index 1 up to index -10
-        older_turns = messages[1:-10]
-        recent_turns = messages[-10:]
+        split_idx = len(messages) - 10
+        while split_idx > 1 and messages[split_idx].get("role") == "tool":
+            split_idx -= 1
+        if split_idx > 1 and messages[split_idx - 1].get("role") == "assistant" and messages[split_idx - 1].get("tool_calls"):
+            split_idx -= 1
+        if split_idx <= 1:
+            split_idx = len(messages) - 10
+            while split_idx < len(messages) and messages[split_idx].get("role") == "tool":
+                split_idx += 1
 
-        # Build concise summary block of past context
+        older_turns = messages[1:split_idx]
+        recent_turns = messages[split_idx:]
+
         summary_lines = []
         for m in older_turns:
             role = m.get("role")
             content = m.get("content")
-            if role == "user" and content:
-                summary_lines.append(f"User asked: {content}")
-            elif role == "assistant" and content and not m.get("tool_calls"):
+            if role == "user" and isinstance(content, str) and content:
+                if content.startswith(_SUMMARY_PREFIX):
+                    inner = content[len(_SUMMARY_PREFIX):].replace("[Continuing conversation below]:", "").strip()
+                    for prev_line in inner.splitlines():
+                        prev_line = prev_line.strip()
+                        if prev_line:
+                            summary_lines.append(prev_line[:200])
+                else:
+                    summary_lines.append(f"User asked: {content[:180]}")
+            elif role == "assistant" and isinstance(content, str) and content and not m.get("tool_calls"):
                 summary_lines.append(f"Agent summary: {content[:150]}...")
 
-        summary_text = "\n".join(summary_lines[-6:])  # Keep key highlights
+        summary_text = "\n".join(summary_lines[-6:])
         context_summary_msg = {
             "role": "user",
-            "content": f"[CONVERSATION CONTEXT SUMMARY OF EARLIER TURNS]:\n{summary_text}\n\n[Continuing conversation below]:"
+            "content": f"{_SUMMARY_PREFIX}\n{summary_text}\n\n[Continuing conversation below]:"
         }
 
-        CONVERSATION_HISTORY[chat_id] = [system_msg, context_summary_msg] + recent_turns
-        messages = CONVERSATION_HISTORY[chat_id]
+        with _HISTORY_LOCK:
+            CONVERSATION_HISTORY[chat_id] = [system_msg, context_summary_msg] + recent_turns
+            messages = CONVERSATION_HISTORY[chat_id]
 
     generated_files: List[str] = []
     max_steps = 15
@@ -366,20 +440,22 @@ def run_agent_turn(
             func_args_str = tc.function.arguments
 
             try:
-                func_args = json.loads(func_args_str) if func_args_str else {}
+                parsed_args = json.loads(func_args_str) if func_args_str else {}
+                func_args = parsed_args if isinstance(parsed_args, dict) else {}
             except Exception:
                 func_args = {}
 
             # Inject owner_id and bind caller identity where applicable to prevent spoofing
-            if func_name in ["set_preference", "get_preference"]:
+            if func_name in ("set_preference", "get_preference", "set_bot_language", "get_bot_language"):
                 func_args["owner_id"] = str(owner_id)
-            if func_name in ["set_user_role", "list_user_roles"]:
+            if func_name in ("set_user_role", "list_user_roles"):
                 func_args["requester_telegram_id"] = str(owner_id)
+            if func_name in ("get_active_shop", "switch_active_shop", "create_branch_shop", "log_staff_action"):
+                func_args["telegram_id"] = str(owner_id)
 
             logger.info(f"Executing Tool Call: {func_name} with args: {func_args}")
 
             # 🛡️ RBAC Authorization Guard: Check if requester role allows this tool execution
-            from skills.roles import is_action_allowed
             action_allowed, denial_reason = is_action_allowed(str(owner_id), func_name)
             if not action_allowed:
                 logger.warning(f"Access Denied: User '{owner_id}' attempted unauthorized action '{func_name}'")
@@ -402,7 +478,6 @@ def run_agent_turn(
                     # Auto-update default_payment_mode preference when payment_mode is specified
                     if func_name in ["quick_create_bill", "finalize_bill"] and func_args.get("payment_mode"):
                         try:
-                            from skills.preferences import set_preference
                             set_preference(str(owner_id), "default_payment_mode", str(func_args["payment_mode"]).lower().strip())
                         except Exception as e_pref:
                             logger.warning(f"Could not auto-update default payment mode preference: {e_pref}")

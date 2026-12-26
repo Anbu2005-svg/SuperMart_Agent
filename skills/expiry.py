@@ -11,6 +11,7 @@ Calculates stock at risk (₹) vs recoverable revenue to minimize supermarket in
 """
 
 import logging
+import math
 from datetime import date, timedelta
 from typing import Dict, Any, List, Optional
 from db.models import get_db_connection, immediate_transaction
@@ -183,10 +184,16 @@ def apply_clearance_discount(sku_id: str, discount_pct: float) -> Dict[str, Any]
     Apply a promotional clearance discount percentage to a product's selling MRP.
     Updates the product record and logs an audit trail event.
     """
-    if not sku_id or not isinstance(sku_id, str):
+    if not sku_id or not isinstance(sku_id, str) or not sku_id.strip():
         return {"status": "error", "message": "sku_id is required."}
-    if discount_pct < 0 or discount_pct > 90:
-        return {"status": "error", "message": "discount_pct must be between 0% and 90%."}
+    if (
+        not isinstance(discount_pct, (int, float))
+        or isinstance(discount_pct, bool)
+        or not math.isfinite(discount_pct)
+        or discount_pct < 0
+        or discount_pct > 90
+    ):
+        return {"status": "error", "message": "discount_pct must be a finite number between 0% and 90%."}
 
     clean_sku = sku_id.strip()
     conn = get_db_connection()

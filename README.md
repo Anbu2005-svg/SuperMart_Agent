@@ -159,9 +159,9 @@ Telegram Voice Note / Text Message / Barcode or Invoice Photo (update_id)
 
 ---
 
-## 🧪 Automated Test Suite (176 Tests)
+## 🧪 Automated Test Suite (201 Tests)
 
-The codebase includes **176 automated tests** across 21 test files running against PostgreSQL:
+The codebase includes **201 automated tests** across 22 test files running against PostgreSQL and unit/mock harnesses:
 
 ```bash
 pytest tests/ -v
@@ -174,6 +174,7 @@ pytest tests/ -v
 * **[tests/test_automation_and_visual_features.py](tests/test_automation_and_visual_features.py)** (3 tests): Scheduled alerts daemon, vendor invoice OCR stock intake, trilingual i18n localization.
 * **[tests/test_analytics_and_dashboard_features.py](tests/test_analytics_and_dashboard_features.py)** (3 tests): Festival seasonal demand projections, Z-score anomaly detection, HTML5 dashboard export.
 * **[tests/test_security_hardening.py](tests/test_security_hardening.py)** (26 tests): Token-bucket rate limiting, brute-force lockouts, GSTIN validation, XML escaping, path-traversal defense.
+* **[tests/test_optimizations_and_edge_cases.py](tests/test_optimizations_and_edge_cases.py)** (25 tests): All 137 tool schema/dispatch parity checks, dynamic tool routing, context-compression integrity, same-chat concurrency lock, LRU & identity-spoofing guards, RBAC owner-only enforcement across tools & slash commands, invoice OCR path/JSON/empty guards, token-AND product lookup, billing savepoint fallback, HTTP server concurrency/headers, connection pool ping/close, ASR mel cache & chunking, dashboard/catalog XSS, mobile CSS, JS runtime & WCAG AA contrast checks.
 * **[tests/test_enterprise_suite.py](tests/test_enterprise_suite.py)** (16 tests): Customer feedback, Khata EMI installment plans, purchase orders, RBAC roles.
 * **[tests/test_new_features.py](tests/test_new_features.py)** (17 tests): Offline KiranaSpeech ONNX voice billing (WAV + OGG/Opus + private HF download), UPI QR, expiry markdown, WhatsApp links, supplier ledger, ABC classification.
 * **[tests/test_inventory_edge_cases.py](tests/test_inventory_edge_cases.py)** (12 tests): FEFO batch expiry ordering, loose goods decimal quantities, low-stock warnings.

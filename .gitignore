@@ -8,6 +8,7 @@ __pycache__/
 *.pdf
 *.pptx
 *.png
+!web/icons/*.png
 .pytest_cache/
 generated_docs/
 generated_reports/

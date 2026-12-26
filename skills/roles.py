@@ -8,23 +8,69 @@ Restricts sensitive actions with helpful security explanations.
 """
 
 import os
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 from db.models import get_db_connection, immediate_transaction
-from skills.security import is_admin_user
 
 # Actions strictly reserved for Owner
 OWNER_ONLY_ACTIONS = {
+    # Financial & Executive Analytics / P&L
     "profit_loss_report",
+    "get_pnl_summary",
+    "export_pnl_pdf",
     "daily_profit_dashboard",
     "business_health_score",
-    "get_audit_trail",
+    "generate_end_of_day_report",
+    "generate_analysis_deck",
+    "get_dashboard_summary",
+    "export_dashboard_html",
+    "period_summary",
+    "compute_abc_classification",
+    "detect_dead_stock",
+    "get_wastage_summary",
+    "get_customer_rfm_analysis",
+    "get_khata_aging_summary",
+    "list_drawer_sessions",
+    "close_day",
+    # Tax & GST Compliance
     "export_gstr1",
     "export_gstr1_json",
+    "get_gst_itc_summary",
     "update_gst_slab",
+    # Pricing, Margins & Discounts
+    "apply_clearance_discount",
+    "bulk_update_prices",
+    "log_price_change",
+    "check_price_inflation",
+    "check_catalog_profit_margins",
+    "validate_item_margin",
+    "get_product_price_history",
+    # Destructive Billing, Catalog & Stock Admin
+    "void_bill",
     "archive_product",
+    "apply_stock_reconciliation",
+    "import_catalog_csv",
+    "export_catalog_csv",
+    "populate_default_inventory",
+    # Credit Limits, Suppliers & Purchase Orders
     "set_credit_limit",
+    "generate_purchase_order",
+    "add_supplier",
+    "intake_invoice_stock",
+    "record_supplier_bill",
+    "record_supplier_payment",
+    "get_supplier_ledger",
+    "get_pending_payables",
+    # Security, Roles, Audit, Multi-Shop & Alerts Admin
+    "get_audit_trail",
+    "get_staff_activity_summary",
     "set_user_role",
-    "generate_purchase_order"
+    "list_user_roles",
+    "create_branch_shop",
+    "switch_active_shop",
+    "create_scheduled_alert",
+    "toggle_scheduled_alert",
+    "trigger_due_scheduled_alerts",
+    "set_preference",
 }
 
 
@@ -51,11 +97,12 @@ def get_user_role(telegram_id: str) -> str:
         row = cur.fetchone()
         cur.close()
 
-        if row:
-            return row["role"].lower()
-        
-        # If no explicit role configured and no admin whitelist defined, default to 'owner'
-        if not admin_env:
+        if row and row.get("role"):
+            return str(row["role"]).strip().lower()
+
+        # Fail-closed by default: unknown users without an explicit role or ADMIN_TELEGRAM_IDS entry get 'staff'
+        allow_default_owner = os.getenv("ALLOW_DEFAULT_OWNER", "false").strip().lower() in ("true", "1", "yes")
+        if allow_default_owner and not admin_env:
             return "owner"
         return "staff"
     finally:
@@ -80,7 +127,7 @@ def set_user_role(
             "message": "⛔ Access Denied: Only a verified Supermarket Owner can assign or modify user roles."
         }
 
-    role_clean = new_role.strip().lower()
+    role_clean = str(new_role or "").strip().lower()
     if role_clean not in ("owner", "staff"):
         return {"status": "error", "message": "Role must be either 'owner' or 'staff'."}
 
@@ -147,7 +194,8 @@ def is_action_allowed(telegram_id: str, action_name: str) -> Tuple[bool, Optiona
     """
     Check if a specific tool/action is permitted for the given Telegram user.
     """
-    if action_name not in OWNER_ONLY_ACTIONS:
+    action_clean = str(action_name or "").strip().lower()
+    if action_clean not in OWNER_ONLY_ACTIONS:
         return True, None
 
     role = get_user_role(telegram_id)
@@ -155,6 +203,6 @@ def is_action_allowed(telegram_id: str, action_name: str) -> Tuple[bool, Optiona
         return True, None
 
     return False, (
-        f"⛔ **Permission Denied:** Action `{action_name}` is restricted to Supermarket **Owner** accounts.\n"
+        f"⛔ **Permission Denied:** Action `{action_clean}` is restricted to Supermarket **Owner** accounts.\n"
         f"Your current role is **Staff / Cashier**. Please ask the store owner for authorization."
     )
