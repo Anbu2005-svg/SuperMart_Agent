@@ -22,8 +22,13 @@
         <img src="/icons/icon.svg" alt="SuperMart Ops" width="44" height="44" />
         <div>
           <h1>SuperMart Ops Console</h1>
-          <p class="muted">Installable Supermarket POS &amp; Operations PWA</p>
+          <p class="muted">Same Shop login for Website &amp; Telegram Bot</p>
         </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+        <button id="tab-login" type="button" class="auth-tab active" role="tab" aria-selected="true" aria-controls="login-form" data-auth-tab="login">Log In</button>
+        <button id="tab-signup" type="button" class="auth-tab" role="tab" aria-selected="false" aria-controls="signup-form" data-auth-tab="signup">Sign Up (New Shop)</button>
       </div>
 
       <form id="login-form" class="stack-md" autocomplete="off">
@@ -36,13 +41,42 @@
           <input id="login-pwd" type="password" class="field" placeholder="Enter shop password" required maxlength="128" />
         </label>
         <div id="login-error" class="inline-alert err hidden" role="alert"></div>
-        <button type="submit" class="btn btn-primary btn-block">Sign In to Live Store DB</button>
+        <button type="submit" class="btn btn-primary btn-block">Log In to Store</button>
+        <p class="auth-note">New user? <button type="button" class="auth-link" data-auth-tab="signup">Create a new shop account</button></p>
+      </form>
+
+      <form id="signup-form" class="stack-md hidden" autocomplete="off">
+        <label class="field-group">
+          <span>Shop Name</span>
+          <input id="signup-shop" type="text" class="field" placeholder="e.g. Anbu SuperMart" required minlength="2" maxlength="100" />
+        </label>
+        <div class="grid-2">
+          <label class="field-group">
+            <span>Password</span>
+            <input id="signup-pwd" type="password" class="field" placeholder="Min 6 chars" required minlength="6" maxlength="128" />
+          </label>
+          <label class="field-group">
+            <span>Confirm Password</span>
+            <input id="signup-pwd-confirm" type="password" class="field" placeholder="Re-enter password" required minlength="6" maxlength="128" />
+          </label>
+        </div>
+        <label class="field-group">
+          <span>Shop Address (Optional)</span>
+          <input id="signup-addr" type="text" class="field" placeholder="e.g. 123 Main St, Chennai" maxlength="255" />
+        </label>
+        <label class="field-group">
+          <span>GSTIN (Optional)</span>
+          <input id="signup-gstin" type="text" class="field mono" placeholder="e.g. 33AABCU9603R1ZM" maxlength="15" />
+        </label>
+        <div id="signup-error" class="inline-alert err hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary btn-block">Create Shop &amp; Sign In</button>
+        <p class="auth-note">Works immediately on Telegram too (<span class="mono">/start &rarr; Existing Shop &rarr; Log In</span>). Already registered? <button type="button" class="auth-link" data-auth-tab="login">Log in</button></p>
       </form>
 
       <div class="auth-divider"><span>or</span></div>
 
       <button id="demo-mode-btn" type="button" class="btn btn-block">Open Offline Demo Workspace (20 Seeded SKUs)</button>
-      <p class="auth-note">Live sign-in uses HttpOnly HMAC sessions + CSRF protection against PostgreSQL. Demo mode persists locally in your browser without touching live store data.</p>
+      <p class="auth-note">Accounts are stored in PostgreSQL with PBKDF2-HMAC-SHA256 (600k iterations), HttpOnly HMAC sessions &amp; CSRF protection.</p>
     </div>
   </div>
 

@@ -126,9 +126,13 @@ def register_shop(
     shop_name: str,
     password: str,
     shop_address: Optional[str] = None,
-    shop_gstin: Optional[str] = None
+    shop_gstin: Optional[str] = None,
+    auto_login_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Register a new supermarket shop in the system with validated password strength."""
+    """Register a new supermarket shop in the system with validated password strength.
+    If `auto_login_id` is provided, also opens its `user_sessions` row atomically without
+    re-running PBKDF2 verification.
+    """
     name = sanitize_input(shop_name, max_length=100)
     clean_pwd = sanitize_input(password, max_length=128)
     if not name or not clean_pwd:
@@ -147,17 +151,31 @@ def register_shop(
             return {"status": "error", "message": f"Shop '{name}' already exists. Please choose Login instead."}
 
         pwd_hash = _hash_password(clean_pwd)
-        with immediate_transaction(conn):
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO shops (shop_name, password_hash, shop_address, shop_gstin)
-                VALUES (%s, %s, %s, %s)
-                RETURNING shop_id
-            """, (name, pwd_hash,
-                  sanitize_input(shop_address, max_length=255) if shop_address else None,
-                  sanitize_input(shop_gstin, max_length=20) if shop_gstin else None))
-            shop_id = cur.fetchone()["shop_id"]
-            cur.close()
+        try:
+            with immediate_transaction(conn):
+                cur = conn.cursor()
+                cur.execute("""
+                    INSERT INTO shops (shop_name, password_hash, shop_address, shop_gstin)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING shop_id
+                """, (name, pwd_hash,
+                      sanitize_input(shop_address, max_length=255) if shop_address else None,
+                      sanitize_input(shop_gstin, max_length=20) if shop_gstin else None))
+                shop_id = cur.fetchone()["shop_id"]
+                if auto_login_id:
+                    clean_aid = sanitize_input(auto_login_id, max_length=64)
+                    cur.execute("""
+                        INSERT INTO user_sessions (telegram_id, shop_id)
+                        VALUES (%s, %s)
+                        ON CONFLICT (telegram_id) DO UPDATE SET
+                            shop_id = EXCLUDED.shop_id,
+                            authenticated_at = CURRENT_TIMESTAMP
+                    """, (clean_aid, shop_id))
+                cur.close()
+        except Exception as exc:
+            if exc.__class__.__name__ == "UniqueViolation" or "unique" in str(exc).lower() or "duplicate key" in str(exc).lower():
+                return {"status": "error", "message": f"Shop '{name}' already exists. Please choose Login instead."}
+            raise
 
         return {
             "status": "success",

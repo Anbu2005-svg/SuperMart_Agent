@@ -529,10 +529,66 @@ def handle_pwa_post(handler, route: str) -> bool:
     secure = _is_https_request(handler)
 
     try:
-        # ── Auth: Shop Login ──
+        # ── Auth: Shop Sign Up (unified with Telegram `shops` table) ──
+        if route == "/api/auth/signup":
+            if not check_http_rate_limit(f"signup:{client_ip}", max_reqs=10, window_sec=60):
+                _send_json(handler, 429, {"status": "error", "message": "Too many sign-up attempts. Please try again later."})
+                return True
+            from skills.auth import register_shop
+            from skills.security import validate_password_strength
+            shop_name = sanitize_input(body.get("shop_name", ""), 100)
+            password = str(body.get("password") or "")
+            confirm_provided = "confirm_password" in body and body.get("confirm_password") is not None
+            confirm_password = str(body.get("confirm_password") or "")
+            shop_address = sanitize_input(body.get("shop_address", ""), 255) or None
+            shop_gstin = sanitize_input(body.get("shop_gstin", ""), 20).upper() or None
+
+            if not shop_name or len(shop_name) < 2:
+                _send_json(handler, 400, {"status": "error", "message": "Shop name must be at least 2 characters long."})
+                return True
+            pwd_ok, pwd_msg = validate_password_strength(password)
+            if not pwd_ok:
+                _send_json(handler, 400, {"status": "error", "message": pwd_msg})
+                return True
+            if confirm_provided and not hmac.compare_digest(password, confirm_password):
+                _send_json(handler, 400, {"status": "error", "message": "Passwords do not match."})
+                return True
+            if shop_gstin:
+                from agent.harness import validate_gstin
+                if not validate_gstin(shop_gstin):
+                    _send_json(handler, 400, {"status": "error", "message": "Invalid GSTIN format. Expected 15 characters like 33AABCU9603R1ZM."})
+                    return True
+
+            actor_id = f"pwa:{client_ip}"
+            reg_res = register_shop(
+                shop_name=shop_name,
+                password=password,
+                shop_address=shop_address,
+                shop_gstin=shop_gstin,
+                auto_login_id=actor_id,
+            )
+            if reg_res.get("status") != "success":
+                msg = str(reg_res.get("message", "Could not register shop."))
+                status = 409 if "already exists" in msg.lower() else 400
+                _send_json(handler, status, {"status": "error", "message": msg})
+                return True
+
+            # Shop creator authenticated directly with the new shop password -> Owner role
+            role = "owner"
+            tok, csrf = create_session_token(actor_id, reg_res["shop_id"], reg_res["shop_name"], role)
+            _send_json(handler, 201, {
+                "status": "success",
+                "message": f"Shop '{reg_res['shop_name']}' registered! Use the same login on Telegram.",
+                "shop_id": reg_res["shop_id"],
+                "shop_name": reg_res["shop_name"],
+                "role": role,
+                "csrf_token": csrf,
+            }, extra_headers={"Set-Cookie": _session_cookie_header(tok, secure)})
+            return True
+
+        # ── Auth: Shop Login (unified with Telegram `shops` table) ──
         if route == "/api/auth/login":
             from skills.auth import login_shop
-            from skills.roles import get_user_role
             shop_name = sanitize_input(body.get("shop_name", ""), 100)
             password = str(body.get("password") or "")
             if not shop_name or not password:
@@ -544,8 +600,9 @@ def handle_pwa_post(handler, route: str) -> bool:
                 status = 429 if "locked" in str(res.get("message", "")).lower() else 401
                 _send_json(handler, status, {"status": "error", "message": res.get("message", "Invalid credentials.")})
                 return True
-            role = get_user_role(actor_id)
-            # Fail-safe for PWA: if ADMIN_TELEGRAM_IDS is unset, shop-password login grants owner
+            # Successful shop_name + password auth proves ownership of the shared shop account.
+            # (Telegram initData logins via /api/auth/telegram continue to enforce get_user_role() fail-closed.)
+            role = "owner"
             tok, csrf = create_session_token(actor_id, res["shop_id"], res["shop_name"], role)
             _send_json(handler, 200, {
                 "status": "success",

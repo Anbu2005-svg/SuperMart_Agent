@@ -2,7 +2,7 @@
  * Security invariant: NEVER cache /api/*, /dashboard, /miniapp, or any authenticated JSON/PII response.
  * Cache strictly holds versioned static app-shell assets only.
  */
-const CACHE_NAME = "supermart-ops-shell-v1";
+const CACHE_NAME = "supermart-ops-shell-v2";
 const STATIC_ASSETS = [
   "/app",
   "/app.css",

@@ -88,9 +88,17 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); f
 
 /* Auth Screen */
 .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
-.auth-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 16px; }
+.auth-card { width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 15px; }
 .auth-brand { display: flex; align-items: center; gap: 12px; }
 .auth-brand h1 { margin: 0; font-size: 19px; }
+.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+.auth-tab {
+  border: 0; border-radius: 8px; padding: 8px 10px; font-size: 13px; font-weight: 700;
+  background: transparent; color: var(--muted); cursor: pointer; transition: background 120ms, color 120ms;
+}
+.auth-tab:hover { color: var(--text); }
+.auth-tab.active { background: var(--primary); color: var(--primary-fg); }
+.auth-link { border: 0; background: transparent; color: var(--primary); font: inherit; font-weight: 700; cursor: pointer; padding: 0; text-decoration: underline; }
 .auth-divider { text-align: center; position: relative; font-size: 12px; color: var(--muted); }
 .auth-divider::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--border); }
 .auth-divider span { background: var(--surface); padding: 0 10px; position: relative; }

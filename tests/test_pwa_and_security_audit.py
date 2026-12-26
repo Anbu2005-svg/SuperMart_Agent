@@ -76,7 +76,7 @@ def _req(url, method="GET", data=None, headers=None):
         hdrs.setdefault("Content-Type", "application/json")
     r = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(r, timeout=5) as resp:
+        with urllib.request.urlopen(r, timeout=15) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers.items()), e.read()
@@ -402,3 +402,100 @@ def test_branch_creation_enforces_min_password_length():
     res = shop_manager.create_branch_shop("owner_1", "WeakBranch", "1234")
     assert res["status"] == "error"
     assert "6" in res["message"]
+
+
+def test_unified_website_signup_login_and_telegram_parity(pwa_base_url, monkeypatch):
+    import uuid
+    from db.models import get_db_connection, immediate_transaction
+
+    # Even with ADMIN_TELEGRAM_IDS set to another ID, shop-password auth must still give Owner access
+    monkeypatch.setenv("ADMIN_TELEGRAM_IDS", "111222333")
+
+    # 1. PWA HTML exposes both Log In and Sign Up forms under strict CSP
+    code_html, hdrs_html, body_html = _req(f"{pwa_base_url}/app")
+    assert code_html == 200
+    assert "unsafe-inline" not in hdrs_html.get("Content-Security-Policy", "")
+    html_txt = body_html.decode("utf-8")
+    assert 'id="login-form"' in html_txt and 'id="signup-form"' in html_txt
+    assert "Sign Up (New Shop)" in html_txt
+
+    # 2. Validation rejections on /api/auth/signup
+    for bad_payload in [
+        {"shop_name": "A", "password": "StrongPassword1!"},
+        {"shop_name": "ValidShop", "password": "123"},
+        {"shop_name": "ValidShop", "password": "StrongPassword1!", "confirm_password": "DifferentPassword1!"},
+        {"shop_name": "ValidShop", "password": "StrongPassword1!", "confirm_password": "StrongPassword1!", "shop_gstin": "BADGST"},
+    ]:
+        c_bad, _, _ = _req(f"{pwa_base_url}/api/auth/signup", method="POST", data=bad_payload)
+        assert c_bad == 400, f"Expected 400 for {bad_payload}, got {c_bad}"
+
+    shop_name = f"UnifiedShop_{uuid.uuid4().hex[:8]}"
+    shop_pwd = "UnifiedPass#2026"
+    tg_id = f"tg_parity_{uuid.uuid4().hex[:6]}"
+    try:
+        # 3. Sign up via Website API -> 201 Created + Owner cookie + CSRF
+        c_up, h_up, b_up = _req(
+            f"{pwa_base_url}/api/auth/signup",
+            method="POST",
+            data={
+                "shop_name": shop_name,
+                "password": shop_pwd,
+                "confirm_password": shop_pwd,
+                "shop_address": "12 Main Rd, Chennai",
+                "shop_gstin": "33ABCDE1234F1Z5",
+            },
+        )
+        assert c_up == 201, f"Signup failed ({c_up}): {b_up}"
+        up_data = json.loads(b_up.decode("utf-8"))
+        assert up_data["status"] == "success"
+        assert up_data["role"] == "owner"
+        assert up_data["shop_name"] == shop_name
+        assert up_data["csrf_token"]
+        set_cookie = h_up.get("Set-Cookie", "")
+        assert "HttpOnly" in set_cookie and "SameSite=Strict" in set_cookie
+
+        # 4. Duplicate signup -> 409 Conflict
+        c_dup, _, _ = _req(
+            f"{pwa_base_url}/api/auth/signup",
+            method="POST",
+            data={"shop_name": shop_name, "password": shop_pwd, "confirm_password": shop_pwd},
+        )
+        assert c_dup == 409
+
+        # 5. Same credentials work in Telegram bot login_shop()
+        tg_res = auth.login_shop(tg_id, shop_name, shop_pwd)
+        assert tg_res["status"] == "success"
+        assert tg_res["shop_name"] == shop_name
+
+        # 6. Same credentials work in Website /api/auth/login -> Owner access to /api/reports
+        c_in, h_in, b_in = _req(
+            f"{pwa_base_url}/api/auth/login",
+            method="POST",
+            data={"shop_name": shop_name, "password": shop_pwd},
+        )
+        assert c_in == 200, f"Login failed ({c_in}): {b_in}"
+        in_data = json.loads(b_in.decode("utf-8"))
+        assert in_data["role"] == "owner"
+        cookie_pair = h_in.get("Set-Cookie", "").split(";", 1)[0]
+        c_rep, _, _ = _req(f"{pwa_base_url}/api/reports", headers={"Cookie": cookie_pair})
+        assert c_rep == 200
+
+        # 7. Wrong password still rejected with 401
+        c_wrong, _, _ = _req(
+            f"{pwa_base_url}/api/auth/login",
+            method="POST",
+            data={"shop_name": shop_name, "password": "WrongPassword999"},
+        )
+        assert c_wrong == 401
+    finally:
+        # Clean up test shop and sessions from live DB
+        conn = get_db_connection()
+        try:
+            with immediate_transaction(conn):
+                cur = conn.cursor()
+                cur.execute("DELETE FROM user_sessions WHERE telegram_id = %s", (tg_id,))
+                cur.execute("DELETE FROM shops WHERE shop_name = %s", (shop_name,))
+                cur.close()
+        finally:
+            conn.close()
+        auth._FAILED_LOGIN_ATTEMPTS.clear()

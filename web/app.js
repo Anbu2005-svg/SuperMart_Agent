@@ -636,6 +636,33 @@
     }
   });
 
+  // Auth tab switching (Log In vs Sign Up — unified with Telegram shops table)
+  function setAuthTab(tab) {
+    const isSignup = tab === "signup";
+    const loginForm = document.getElementById("login-form");
+    const signupForm = document.getElementById("signup-form");
+    const tabLogin = document.getElementById("tab-login");
+    const tabSignup = document.getElementById("tab-signup");
+    if (!loginForm || !signupForm) return;
+    loginForm.classList.toggle("hidden", isSignup);
+    signupForm.classList.toggle("hidden", !isSignup);
+    tabLogin.classList.toggle("active", !isSignup);
+    tabSignup.classList.toggle("active", isSignup);
+    tabLogin.setAttribute("aria-selected", String(!isSignup));
+    tabSignup.setAttribute("aria-selected", String(isSignup));
+    document.getElementById("login-error").classList.add("hidden");
+    document.getElementById("signup-error").classList.add("hidden");
+    const focusEl = document.getElementById(isSignup ? "signup-shop" : "login-shop");
+    if (focusEl) focusEl.focus();
+  }
+
+  document.addEventListener("click", (e) => {
+    const tabBtn = e.target.closest("[data-auth-tab]");
+    if (tabBtn) {
+      setAuthTab(tabBtn.dataset.authTab);
+    }
+  });
+
   // Static shell bindings
   document.getElementById("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -650,10 +677,57 @@
       appState.shopName = data.shop_name;
       appState.role = data.role;
       appState.csrf = data.csrf_token;
+      document.getElementById("login-pwd").value = "";
       await loadLiveData();
       renderView();
-      toast(`Signed into ${data.shop_name}.`);
+      toast(`Signed into ${data.shop_name}. Same login works on Telegram!`);
     } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  document.getElementById("signup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("signup-error");
+    errEl.classList.add("hidden");
+    const shopName = document.getElementById("signup-shop").value.trim();
+    const password = document.getElementById("signup-pwd").value;
+    const confirmPassword = document.getElementById("signup-pwd-confirm").value;
+    const shopAddress = document.getElementById("signup-addr").value.trim();
+    const shopGstin = document.getElementById("signup-gstin").value.trim().toUpperCase();
+
+    if (password.length < 6) {
+      errEl.textContent = "Password must be at least 6 characters long.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (password !== confirmPassword) {
+      errEl.textContent = "Passwords do not match.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    try {
+      const data = await apiPost("/api/auth/signup", {
+        shop_name: shopName,
+        password,
+        confirm_password: confirmPassword,
+        shop_address: shopAddress || null,
+        shop_gstin: shopGstin || null,
+      });
+      appState.mode = "live";
+      appState.shopName = data.shop_name;
+      appState.role = data.role;
+      appState.csrf = data.csrf_token;
+      document.getElementById("signup-pwd").value = "";
+      document.getElementById("signup-pwd-confirm").value = "";
+      await loadLiveData();
+      renderView();
+      toast(`Shop "${data.shop_name}" created! Use the same login in Telegram too.`);
+    } catch (err) {
+      if (String(err.message || "").toLowerCase().includes("already exists")) {
+        document.getElementById("login-shop").value = shopName;
+      }
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
     }
@@ -729,6 +803,7 @@
   try { applyTheme(localStorage.getItem(THEME_KEY) || "dark"); } catch (_) { applyTheme("dark"); }
   const initialHash = (window.location.hash || "").replace(/^#/, "");
   if (NAV_ITEMS.some((i) => i.id === initialHash)) appState.view = initialHash;
+  if (initialHash === "signup") setAuthTab("signup");
 
   fetch("/api/auth/me", { credentials: "same-origin" })
     .then((r) => (r.ok ? r.json() : null))
